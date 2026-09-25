@@ -111,7 +111,7 @@ VS Code alone is **not enough** -- you need the Build Tools separately.
 
 ## Getting Started
 
-git clone https://github.com/USER/ARIA.git
+git clone https://github.com/lold3344/ARIA.git
 cd ARIA
 cargo build --release
 .\target\release\aria.exe
