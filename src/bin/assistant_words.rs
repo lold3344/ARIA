@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut v: Vec<_> = words.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|b| std::cmp::Reverse(b.1));
 
     println!("Top 30 words in assistant responses ({} total words):", total);
     for (i, (w, c)) in v.iter().take(30).enumerate() {

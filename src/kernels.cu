@@ -881,12 +881,19 @@ extern "C" __global__ void softmax_ce_masked(
     int tid = threadIdx.x;
     int bsz = blockDim.x;
     if (t >= T) return;
-    if (fabsf(mask[t]) < 0.5f) { return; }
 
     const __half* row  = logits   + (long)t * V;
     __half*       drow = d_logits + (long)t * V;
+    if (fabsf(mask[t]) < 0.5f) {
+        for (int v = tid; v < V; v += bsz) drow[v] = __float2half(0.0f);
+        return;
+    }
+
     int tgt = targets[t];
-    if (tgt < 0 || tgt >= V) return;
+    if (tgt < 0 || tgt >= V) {
+        for (int v = tid; v < V; v += bsz) drow[v] = __float2half(0.0f);
+        return;
+    }
 
     // max
     float mx = -1e30f;

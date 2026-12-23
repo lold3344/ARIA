@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -321,8 +323,19 @@ fn apply_merges(word: &str, merge_rank: &HashMap<(String, String), usize>) -> Ve
 // ─────────────────────────────────────────────────────────────
 //  Tokenizer impl
 // ─────────────────────────────────────────────────────────────
+impl Default for Tokenizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Tokenizer {
-    pub fn new() -> Self { Self::with_vocab(32_000) }
+    pub fn new() -> Self {
+        let target = std::env::var("ARIA_VOCAB_SIZE")
+            .ok().and_then(|s| s.parse().ok()).filter(|&n| n >= 512)
+            .unwrap_or(32_000);
+        Self::with_vocab(target)
+    }
 
     pub fn with_vocab(target: usize) -> Self {
         let mut t = Self {
@@ -497,38 +510,56 @@ impl Tokenizer {
         let mut tokens = vec![START];
         let turns: Vec<&str> = text.split('\n').collect();
 
-        let mut assistant_token_start: Option<usize> = None;
+        let mut assistant_ranges = Vec::new();
+        let mut assistant_start: Option<usize> = None;
+        let mut saw_role = false;
         for turn in turns {
             let trimmed = turn.trim();
             if trimmed.is_empty() { continue; }
             if let Some(rest) = trimmed.strip_prefix("Пользователь:") {
+                saw_role = true;
+                if let Some(start) = assistant_start.take() {
+                    assistant_ranges.push((start.saturating_sub(1), tokens.len().saturating_sub(1)));
+                }
                 tokens.push(USER);
                 self.encode_text_to_tokens(&clean_line(rest), &mut tokens);
             } else if let Some(rest) = trimmed.strip_prefix("Ассистент:") {
+                saw_role = true;
+                if let Some(start) = assistant_start.take() {
+                    assistant_ranges.push((start.saturating_sub(1), tokens.len().saturating_sub(1)));
+                }
                 tokens.push(ASSISTANT);
-                assistant_token_start = Some(tokens.len());
+                assistant_start = Some(tokens.len());
                 self.encode_text_to_tokens(&clean_line(rest), &mut tokens);
             } else {
+                if let Some(start) = assistant_start.take() {
+                    assistant_ranges.push((start.saturating_sub(1), tokens.len().saturating_sub(1)));
+                }
                 // Unknown turn header: treat as user text (not trained).
                 tokens.push(USER);
                 self.encode_text_to_tokens(&clean_line(trimmed), &mut tokens);
             }
         }
+        let ends_with_assistant = assistant_start.is_some();
+        if let Some(start) = assistant_start {
+            assistant_ranges.push((start.saturating_sub(1), tokens.len().saturating_sub(1)));
+        }
         tokens.push(END);
 
-        // One mask entry per target position (tokens.len() - 1). Only assistant tokens are
-        // trained; the final <END> is also trained so the model learns to stop.
+        // One mask entry per target position (tokens.len() - 1). Train every assistant
+        // turn and its terminating <END>; plain text without role headers is fully trained.
         let mut mask = vec![0.0f32; tokens.len() - 1];
-        if let Some(start) = assistant_token_start {
-            // dialog format: train only on assistant tokens
-            let from = start.saturating_sub(1);
-            let to = tokens.len().saturating_sub(1);
-            for t in from..to {
-                if t < mask.len() { mask[t] = 1.0f32; }
-            }
+        if !saw_role {
+            mask.fill(1.0);
         } else {
-            // plain text: train on all tokens
-            for m in mask.iter_mut() { *m = 1.0f32; }
+            for (from, to) in assistant_ranges {
+                for weight in mask.iter_mut().take(to).skip(from) {
+                    *weight = 1.0;
+                }
+            }
+            if ends_with_assistant {
+                *mask.last_mut().unwrap() = 1.0;
+            }
         }
         (tokens, mask)
     }
@@ -585,7 +616,7 @@ impl Tokenizer {
     }
 
     // Constrained decoding: mask logits of non-Cyrillic and profanity tokens to -inf
-    pub fn mask_logits(&self, logits: &mut Vec<f32>) {
+    pub fn mask_logits(&self, logits: &mut [f32]) {
         for (id, v) in logits.iter_mut().enumerate() {
             if !self.allowed_ids.contains(&id) || self.bad_ids.contains(&id) {
                 *v = f32::NEG_INFINITY;
@@ -722,5 +753,45 @@ impl Tokenizer {
 
         t.frozen = true;
         Ok(t)
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokenizer() -> Tokenizer {
+        let mut tokenizer = Tokenizer::with_vocab(512);
+        let texts = vec![
+            "Пользователь: привет\nАссистент: здравствуйте".to_string();
+            5
+        ];
+        tokenizer.feed_batch(&texts);
+        tokenizer.freeze();
+        tokenizer
+    }
+
+    #[test]
+    fn dialog_mask_trains_assistant_response_and_end_only() {
+        let mut tokenizer = tokenizer();
+        let (tokens, mask) = tokenizer.encode_dialog(
+            "Пользователь: привет\nАссистент: здравствуйте"
+        );
+        let assistant = tokens.iter().position(|&id| id == ASSISTANT).unwrap();
+        assert_eq!(mask.len(), tokens.len() - 1);
+        assert!(mask[assistant..].iter().all(|&weight| weight == 1.0));
+        assert!(mask[..assistant].iter().all(|&weight| weight == 0.0));
+    }
+
+    #[test]
+    fn dialog_mask_does_not_train_following_user_turn() {
+        let mut tokenizer = tokenizer();
+        let (tokens, mask) = tokenizer.encode_dialog(
+            "Пользователь: привет\nАссистент: здравствуйте\nПользователь: как дела"
+        );
+        let user = tokens.iter().rposition(|&id| id == USER).unwrap();
+        assert!(mask[..user].contains(&1.0));
+        assert!(mask[user..].iter().all(|&weight| weight == 0.0));
     }
 }

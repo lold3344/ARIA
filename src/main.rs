@@ -62,12 +62,12 @@ fn main() -> anyhow::Result<()> {
     let encryptor = EncryptionManager::new(&encryption_key)?;
 
     let json_dir = "aria json";
-    fs::create_dir_all(&json_dir)?;
+    fs::create_dir_all(json_dir)?;
     let db_path = "aria json/aria_dialogs.json";
     db::init_db(db_path)?;
 
     let data_dir = "data base";
-    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(data_dir)?;
 
 
     println!("Data directory: {}\n", data_dir);
@@ -283,7 +283,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn train_fresh(tokenizer: &mut Tokenizer, data_dir: &str, checkpoint_path: &str) -> anyhow::Result<TransformerModel> {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Result as IoResult};
 
     // Limit vocab building to avoid OOM — full corpus not needed for BPE
     let vocab_lines: usize = std::env::var("ARIA_VOCAB_LINES")
@@ -300,7 +300,7 @@ fn train_fresh(tokenizer: &mut Tokenizer, data_dir: &str, checkpoint_path: &str)
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             if ext == "txt" {
                 if let Ok(f) = std::fs::File::open(&p) {
-                    for line in BufReader::new(f).lines().flatten() {
+                    for line in BufReader::new(f).lines().map_while(IoResult::ok) {
                         tokenizer.encode(&line);
                         total_lines += 1;
                         if total_lines >= vocab_lines { break 'outer; }
@@ -308,7 +308,7 @@ fn train_fresh(tokenizer: &mut Tokenizer, data_dir: &str, checkpoint_path: &str)
                 }
             } else if ext == "jsonl" {
                 if let Ok(f) = std::fs::File::open(&p) {
-                    for line in BufReader::new(f).lines().flatten() {
+                    for line in BufReader::new(f).lines().map_while(IoResult::ok) {
                         let line = line.trim().to_string();
                         if line.is_empty() { continue; }
                         if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) {

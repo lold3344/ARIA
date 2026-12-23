@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
     let mut generated: Vec<usize> = Vec::new();
 
     let t0 = Instant::now();
-    for step in 0..max_tokens {
+    for _ in 0..max_tokens {
         let mut logits = model.forward_gpu(&ids);
         tokenizer.mask_logits(&mut logits);
 
@@ -39,8 +39,7 @@ fn main() -> anyhow::Result<()> {
 
         let token = model.sample_top_k(&logits, temperature, k);
         if token >= vocab { break; }
-        if (token == 0 || token == 3) && step >= 3 { break; }
-        if token == 1 { continue; }
+        if token == 0 || token == 3 || token == 1 { break; }
 
         generated.push(token);
         ids.push(token);

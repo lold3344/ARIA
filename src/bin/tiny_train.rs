@@ -9,7 +9,9 @@ use rand::seq::SliceRandom;
 #[derive(serde::Deserialize)]
 struct DialogRecord { text: String }
 
-fn load_tiny_subset(path: &str, max_records: usize, tokenizer: &mut Tokenizer) -> anyhow::Result<(Vec<Vec<usize>>, Vec<Vec<f32>>)> {
+type TinySubset = (Vec<Vec<usize>>, Vec<Vec<f32>>);
+
+fn load_tiny_subset(path: &str, max_records: usize, tokenizer: &mut Tokenizer) -> anyhow::Result<TinySubset> {
     let f = File::open(path)?;
     let r = BufReader::new(f);
     let mut seqs = vec![];
@@ -88,8 +90,8 @@ fn main() -> anyhow::Result<()> {
         let mut step_loss = 0.0f32;
         let mut step_batches = 0usize;
         for (s, m) in train_seqs.chunks(batch_size).zip(train_masks.chunks(batch_size)).take(batches_per_step) {
-            let s: Vec<Vec<usize>> = s.iter().cloned().collect();
-            let m: Vec<Vec<f32>> = m.iter().cloned().collect();
+            let s: Vec<Vec<usize>> = s.to_vec();
+            let m: Vec<Vec<f32>> = m.to_vec();
             let loss = model.train_batch_masked(&s, &m, lr);
             if loss.is_finite() { step_loss += loss; step_batches += 1; }
         }
@@ -99,8 +101,8 @@ fn main() -> anyhow::Result<()> {
             let mut val_loss = 0.0f32;
             let mut val_batches = 0usize;
             for (s, m) in val_seqs.chunks(batch_size).zip(val_masks.chunks(batch_size)) {
-                let s: Vec<Vec<usize>> = s.iter().cloned().collect();
-                let m: Vec<Vec<f32>> = m.iter().cloned().collect();
+                let s: Vec<Vec<usize>> = s.to_vec();
+                let m: Vec<Vec<f32>> = m.to_vec();
                 let loss = model.train_batch_masked(&s, &m, 0.0);
                 if loss.is_finite() { val_loss += loss; val_batches += 1; }
             }

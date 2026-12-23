@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::fs;
-use std::io::Write;
 use std::time::Instant;
 use memmap2::Mmap;
 
@@ -40,10 +39,10 @@ fn quantize_f16_to_int4(weights_f16: &[f16]) -> (Vec<u8>, Vec<f32>) {
     let inv_scale = if scale > 1e-6 { 1.0 / scale } else { 0.0 };
 
     // Quantize: 2 weights per byte (4 bits each)
-    let mut quantized = vec![0u8; (len + 1) / 2];
+    let mut quantized = vec![0u8; len.div_ceil(2)];
     for i in 0..len {
         let val = (weights_f16[i].to_f32() * inv_scale).round() as i8;
-        let clamped = val.max(-8).min(7) as u8 & 0x0F;
+        let clamped = val.clamp(-8, 7) as u8 & 0x0F;
 
         if i % 2 == 0 {
             quantized[i / 2] = clamped;
@@ -393,7 +392,6 @@ pub struct TransformerModel {
 // ─────────────────────────────────────────────────────────────
 // True Gaussian (Box-Muller) for proper Xavier/He init.
 fn randn_gaussian(n: usize, scale: f32) -> Vec<f32> {
-    use rand::distributions::{Distribution, Standard};
     let mut rng = rand::thread_rng();
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
@@ -468,7 +466,7 @@ fn write_gguf_file(
     adam_step: i32, is_checkpoint: bool,
     tokenizer_json: Option<&str>,
 ) -> anyhow::Result<()> {
-    use std::io::{BufWriter, Write as IoWrite, Seek, SeekFrom};
+    use std::io::{BufWriter, Write as IoWrite, Seek};
 
     let file = fs::File::create(path)?;
     let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
@@ -517,7 +515,7 @@ fn write_gguf_file(
     let mut cur_off = 0u64;
     for (i, (_, data, _)) in tensors.iter().enumerate() {
         offsets[i] = cur_off;
-        let padded = (data.len() as u64 + 31) / 32 * 32;
+        let padded = (data.len() as u64).div_ceil(32) * 32;
         cur_off += padded;
     }
 
@@ -530,7 +528,7 @@ fn write_gguf_file(
     }
 
     // pad header to 32-byte alignment
-    let pos = w.seek(SeekFrom::Current(0))?;
+    let pos = w.stream_position()?;
     let pad = (32 - pos % 32) % 32;
     w.write_all(&vec![0u8; pad as usize])?;
 
@@ -548,7 +546,7 @@ fn write_gguf_file(
 // Q4_0: blocks of 32 floats → 1 f16 scale + 16 bytes nibbles = 18 bytes/block
 fn quantize_q4_0(data: &[f32]) -> Vec<u8> {
     const BLOCK: usize = 32;
-    let n_blocks = (data.len() + BLOCK - 1) / BLOCK;
+    let n_blocks = data.len().div_ceil(BLOCK);
     let mut out = Vec::with_capacity(n_blocks * 18);
 
     for b in 0..n_blocks {
@@ -576,12 +574,12 @@ fn quantize_q4_0(data: &[f32]) -> Vec<u8> {
 
 fn cfg1d(n: usize) -> LaunchConfig {
     let t = 256usize;
-    LaunchConfig { grid_dim: (((n + t - 1) / t) as u32, 1, 1), block_dim: (t as u32, 1, 1), shared_mem_bytes: 0 }
+    LaunchConfig { grid_dim: (n.div_ceil(t) as u32, 1, 1), block_dim: (t as u32, 1, 1), shared_mem_bytes: 0 }
 }
 fn cfg_warp(rows: usize) -> LaunchConfig {
     let rp = 32usize;
     LaunchConfig {
-        grid_dim: (1, ((rows + rp - 1) / rp) as u32, 1),
+        grid_dim: (1, rows.div_ceil(rp) as u32, 1),
         block_dim: (32, rp as u32, 1),
         shared_mem_bytes: (4 * rp) as u32,
     }
@@ -604,7 +602,7 @@ fn cfg_attn_sfx(bh: usize, t: usize) -> LaunchConfig {
 fn cfg_reduce(n: usize) -> LaunchConfig {
     let t = 256usize;
     LaunchConfig {
-        grid_dim: (((n + t - 1) / t) as u32, 1, 1),
+        grid_dim: (n.div_ceil(t) as u32, 1, 1),
         block_dim: (t as u32, 1, 1),
         shared_mem_bytes: (t * 4) as u32,
     }
@@ -724,7 +722,6 @@ fn make_layer(stream: &Arc<CudaStream>, d: usize, num_layers: usize, ff: usize) 
 
     macro_rules! up16 { ($data:expr) => { upload_f16(stream, &$data) } }
     macro_rules! up32 { ($data:expr) => { upload_f32(stream, &$data) } }
-    macro_rules! z32 { ($n:expr) => { up32!(zeros_f32_v($n)) } }
 
     let w_qkv_data = randn_f16(d * 3 * d, s_qkv);
     let b_qkv_data = zeros_f32_v(3 * d);
@@ -904,7 +901,6 @@ impl TransformerModel {
 
         macro_rules! up16 { ($d:expr) => { upload_f16(&stream, &$d) } }
         macro_rules! up32 { ($d:expr) => { upload_f32(&stream, &$d) } }
-        macro_rules! z32 { ($n:expr) => { up32!(zeros_f32_v($n)) } }
 
         let embed_data     = randn_f16(vocab_size * d_model, se);
         let pos_embed_data = from_f16(&pos_data);
@@ -1025,7 +1021,7 @@ impl TransformerModel {
             grad_norm_sq: zf32!(1),
             // Sized for the largest grad tensor (embedding = vocab*d_model).
             // norm_reduce writes one partial float per 256-thread block.
-            partial_norm_buf: zf32!((vocab_size * d_model + 255) / 256 + 16),
+            partial_norm_buf: zf32!((vocab_size * d_model).div_ceil(256) + 16),
             ids_buf:      zi32!(mbn * mt),
             tgt_buf:      zi32!(mbn * mt),
             msk_buf:      zf32!(mbn * mt),
@@ -1205,8 +1201,9 @@ impl TransformerModel {
         let last = &x_norm[(t-1)*d..t*d];
         let embed_f: Vec<f32> = embed_w;
         let mut logits = vec![0f32; self.vocab_size];
+        let logit_scale = 1.0 / (d as f32).sqrt();
         for v in 0..self.vocab_size {
-            logits[v] = last.iter().zip(embed_f[v*d..v*d+d].iter()).map(|(a,b)| a*b).sum();
+            logits[v] = last.iter().zip(embed_f[v*d..v*d+d].iter()).map(|(a,b)| a*b).sum::<f32>() * logit_scale;
         }
 
         (logits, kv)
@@ -1273,8 +1270,7 @@ impl TransformerModel {
         let mut min_id = i32::MAX;
         let mut max_id = i32::MIN;
         let mut bad = 0usize;
-        for i in 0..nt {
-            let id = ids[i];
+        for &id in ids.iter().take(nt) {
             min_id = min_id.min(id);
             max_id = max_id.max(id);
             if id < 0 || id >= self.vocab_size as i32 { bad += 1; }
@@ -1316,8 +1312,9 @@ impl TransformerModel {
 
         let embed_f: Vec<f32> = embed_w;
         let mut logits = vec![0f32; self.vocab_size];
+        let logit_scale = 1.0 / (d as f32).sqrt();
         for v in 0..self.vocab_size {
-            logits[v] = x_norm.iter().zip(embed_f[v*d..v*d+d].iter()).map(|(a,b)| a*b).sum();
+            logits[v] = x_norm.iter().zip(embed_f[v*d..v*d+d].iter()).map(|(a,b)| a*b).sum::<f32>() * logit_scale;
         }
 
         (logits, new_kv)
@@ -1462,7 +1459,7 @@ impl TransformerModel {
             return;
         }
 
-        let config = LoraConfig::new(rank as usize, rank as f32);
+        let config = LoraConfig::new(rank, rank as f32);
         println!("[LoRA] Enabling with rank={}, alpha={}", rank, config.alpha);
 
         for li in 0..self.num_layers {
@@ -1499,7 +1496,7 @@ impl TransformerModel {
     }
 
     pub fn enable_lora_backward(&mut self) {
-        if !self.lora_config.is_some() {
+        if self.lora_config.is_none() {
             println!("[LoRA Backward] LoRA not enabled; call enable_lora() first");
             return;
         }
@@ -1537,7 +1534,7 @@ impl TransformerModel {
 
         // embed + pos → x_buf[nt, d]
         {
-            let bx = (d + 255) / 256;
+            let bx = d.div_ceil(256);
             let cfg = LaunchConfig { grid_dim: (nt as u32, bx as u32, 1), block_dim: (256.min(d) as u32, 1, 1), shared_mem_bytes: 0 };
             unsafe { self.stream.launch_builder(&self.fns.emb_pos_fwd_nb)
                 .arg(&mut self.x_buf).arg(&self.embed).arg(&self.pos_embed)
@@ -1860,9 +1857,10 @@ impl TransformerModel {
             }
         }
 
-        // Logits for the whole nt block
+        // Match the scaled tied-embedding logits used during training.
+        let logit_scale = f16::from_f32(1.0f32 / (d as f32).sqrt());
         gemm(&self.blas, &self.x_norm_buf, &self.embed, &mut self.logits_buf,
-             nt, d, vs, false, true, one, f16::from_f32(0.0));
+             nt, d, vs, false, true, logit_scale, f16::from_f32(0.0));
 
         self.stream.synchronize().unwrap();
 
@@ -1876,8 +1874,7 @@ impl TransformerModel {
     //  Training: forward + backward + Adam — fully on GPU
     // ─────────────────────────────────────────────────────────────
     pub fn train_batch_masked(&mut self, seqs: &[Vec<usize>], masks: &[Vec<f32>], lr: f32) -> f32 {
-        let loss = self.train_batch_gpu(seqs, masks, lr);
-        loss
+        self.train_batch_gpu(seqs, masks, lr)
     }
 
     /// Store source info for the current batch so apply_gradients can diagnose inf sources.
@@ -1928,9 +1925,12 @@ impl TransformerModel {
         let mt  = self.max_seq_len;
         let nb  = seqs.len();
         if nb == 0 { return 0.0; }
-        // Normalize cross-entropy gradients by the number of target tokens in the batch.
-        // This prevents FP16 gradient overflow when many sequences are summed together.
-        let total_tokens: usize = seqs.iter().map(|s| s.len().saturating_sub(1)).sum();
+        // Normalize cross-entropy gradients by the number of unmasked targets.
+        // SFT batches can contain mostly user tokens, which must not dilute the
+        // assistant-token gradient scale.
+        let total_tokens: usize = masks.iter()
+            .map(|mask| mask.iter().filter(|&&weight| weight >= 0.5).count())
+            .sum();
         let scale_f = 1.0f32 / total_tokens.max(1) as f32;
 
         self.adam_step += 1;
@@ -2025,7 +2025,7 @@ impl TransformerModel {
             // ── FORWARD PASS ─────────────────────────────────────────
             // embedding_pos_fwd_nb: x_buf[nt,d] = embed[ids[gt]] + pos[gt%t]
             {
-                let bx = (d + 255) / 256;
+                let bx = d.div_ceil(256);
                 let cfg = LaunchConfig { grid_dim: (nt as u32, bx as u32, 1), block_dim: (256.min(d) as u32, 1, 1), shared_mem_bytes: 0 };
                 unsafe { self.stream.launch_builder(&self.fns.emb_pos_fwd_nb)
                     .arg(&mut self.x_buf).arg(&self.embed).arg(&self.pos_embed)
@@ -2240,18 +2240,15 @@ impl TransformerModel {
             // Tied embed grad from output head: g_embed += d_logits^T @ x_norm
             // x_norm_buf currently holds final LN output — use it before overwrite.
             // g_embed_head_f16[v,D] += d_logits[nt,v]^T @ x_norm[nt,D]  → [v, D]
-            // The forward pass applied alpha=logit_scale to the logits GEMM, so cuBLAS
-            // accumulates the correct scaled gradient automatically.
+            // Backpropagate the scale applied by the tied-embedding logits GEMM.
             {
-                unsafe {
-                    gemm(&self.blas, &self.d_logits, &self.x_norm_buf, &mut self.g_embed_head_f16,
-                         v, nt, d, true, false, one, one);
-                }
+                gemm(&self.blas, &self.d_logits, &self.x_norm_buf, &mut self.g_embed_head_f16,
+                     v, nt, d, true, false, logit_scale, one);
             }
 
-            // d_x_norm[nt,D] = d_logits[nt,V] @ embed[V,D]
+            // d_x_norm[nt,D] = d_logits[nt,V] @ embed[V,D] * logit_scale
             gemm(&self.blas, &self.d_logits, &self.embed, &mut self.x_norm_buf,
-                 nt, v, d, false, false, one, f16::from_f32(0.0));
+                 nt, v, d, false, false, logit_scale, f16::from_f32(0.0));
 
             // Zero dx_buf[nt,D], then final LN bwd accumulates
             { let n = nt * d; unsafe { self.stream.launch_builder(&self.fns.zero_f16).arg(&mut self.dx_buf).arg(&(n as i32)).launch(cfg1d(n)).unwrap(); } }
@@ -2288,7 +2285,7 @@ impl TransformerModel {
                         self.stream.launch_builder(&self.fns.bias_grad)
                             .arg(&self.dx_buf).arg(&mut (*grads_ptr).g_b_ff2)
                             .arg(&(nt as i32)).arg(&(d as i32))
-                            .launch(LaunchConfig { grid_dim: (((d+255)/256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
+                            .launch(LaunchConfig { grid_dim: (d.div_ceil(256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
                             .unwrap();
                     }
                 }
@@ -2329,7 +2326,7 @@ impl TransformerModel {
                         self.stream.launch_builder(&self.fns.bias_grad)
                             .arg(&self.tmp_buf).arg(&mut (*grads_ptr).g_b_ff1)
                             .arg(&(nt as i32)).arg(&(ff as i32))
-                            .launch(LaunchConfig { grid_dim: (((ff+255)/256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
+                            .launch(LaunchConfig { grid_dim: (ff.div_ceil(256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
                             .unwrap();
                     }
                 }
@@ -2386,7 +2383,7 @@ impl TransformerModel {
                         self.stream.launch_builder(&self.fns.bias_grad)
                             .arg(&self.dx_buf).arg(&mut (*grads_ptr).g_b_out)
                             .arg(&(nt as i32)).arg(&(d as i32))
-                            .launch(LaunchConfig { grid_dim: (((d+255)/256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
+                            .launch(LaunchConfig { grid_dim: (d.div_ceil(256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
                             .unwrap();
                     }
                 }
@@ -2552,7 +2549,7 @@ impl TransformerModel {
                         self.stream.launch_builder(&self.fns.bias_grad)
                             .arg(&self.tmp_buf).arg(&mut (*grads_ptr).g_b_qkv)
                             .arg(&(nt as i32)).arg(&((3*d) as i32))
-                            .launch(LaunchConfig { grid_dim: (((3*d+255)/256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
+                            .launch(LaunchConfig { grid_dim: ((3 * d).div_ceil(256) as u32,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 })
                             .unwrap();
                     }
                 }
@@ -2605,7 +2602,7 @@ impl TransformerModel {
 
             // Embedding + positional grads
             {
-                let bx = (d + 255) / 256;
+                let bx = d.div_ceil(256);
                 let cfg = LaunchConfig { grid_dim: (nt as u32, bx as u32, 1), block_dim: (256.min(d) as u32, 1, 1), shared_mem_bytes: 0 };
                 unsafe {
                     self.stream.launch_builder(&self.fns.emb_bwd_f32)
@@ -2645,13 +2642,13 @@ impl TransformerModel {
         macro_rules! accum_norm_f16 { ($g:expr) => {{
             let n = ($g).len();
             if n > 0 {
-                let num_blocks = (n + 255) / 256;
+                let num_blocks = n.div_ceil(256);
                 let cfg_norm = cfg_reduce(n);
                 unsafe { self.stream.launch_builder(&self.fns.norm_reduce_f16)
                     .arg(&($g)).arg(&mut self.partial_norm_buf).arg(&(n as i32))
                     .launch(cfg_norm).unwrap(); }
                 let cfg_red = LaunchConfig {
-                    grid_dim: (((num_blocks + 255) / 256) as u32, 1, 1),
+                    grid_dim: (num_blocks.div_ceil(256) as u32, 1, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: (256 * 4) as u32,
                 };
@@ -2663,13 +2660,13 @@ impl TransformerModel {
         macro_rules! accum_norm_f32 { ($g:expr) => {{
             let n = ($g).len();
             if n > 0 {
-                let num_blocks = (n + 255) / 256;
+                let num_blocks = n.div_ceil(256);
                 let cfg_norm = cfg_reduce(n);
                 unsafe { self.stream.launch_builder(&self.fns.norm_reduce_f32)
                     .arg(&($g)).arg(&mut self.partial_norm_buf).arg(&(n as i32))
                     .launch(cfg_norm).unwrap(); }
                 let cfg_red = LaunchConfig {
-                    grid_dim: (((num_blocks + 255) / 256) as u32, 1, 1),
+                    grid_dim: (num_blocks.div_ceil(256) as u32, 1, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: (256 * 4) as u32,
                 };
@@ -2966,10 +2963,10 @@ impl TransformerModel {
         r.read_exact(&mut magic)?;
         anyhow::ensure!(&magic == b"GGUF", "Not a GGUF file: {}", path);
 
-        let mut ru32 = |r: &mut std::io::BufReader<fs::File>| -> anyhow::Result<u32> {
+        let ru32 = |r: &mut std::io::BufReader<fs::File>| -> anyhow::Result<u32> {
             let mut b = [0u8; 4]; r.read_exact(&mut b)?; Ok(u32::from_le_bytes(b))
         };
-        let mut ru64 = |r: &mut std::io::BufReader<fs::File>| -> anyhow::Result<u64> {
+        let ru64 = |r: &mut std::io::BufReader<fs::File>| -> anyhow::Result<u64> {
             let mut b = [0u8; 8]; r.read_exact(&mut b)?; Ok(u64::from_le_bytes(b))
         };
 
@@ -3035,18 +3032,22 @@ impl TransformerModel {
         }
 
         // align to 32 bytes to find data start
-        let header_end = r.seek(SeekFrom::Current(0))?;
+        let header_end = r.stream_position()?;
         let align = 32u64;
-        let data_start = (header_end + align - 1) / align * align;
+        let data_start = header_end.div_ceil(align) * align;
 
         let mut model = Self::new(vocab_size, d_model, num_heads, num_layers, ffn_dim, max_seq_len);
         model.adam_step = adam_step;
         let stream = model.stream.clone();
 
+        // ARIA checkpoints store descriptor dimensions as the tensor byte length.
+        // Read the exact byte payload; multiplying the descriptor by the element
+        // size would over-read and make valid checkpoints fail with EOF.
         macro_rules! load_f16 { ($field:expr, $name:expr) => {
-            if let Some(&(off, _dtype, n)) = tensor_meta.get($name) {
+            if let Some(&(off, dtype, nbytes)) = tensor_meta.get($name) {
+                anyhow::ensure!(dtype == 1, "Unexpected dtype {} for F16 tensor {}", dtype, $name);
                 r.seek(SeekFrom::Start(data_start + off))?;
-                let mut bytes = vec![0u8; n * 2];
+                let mut bytes = vec![0u8; nbytes];
                 r.read_exact(&mut bytes)?;
                 let v: Vec<f16> = bytes.chunks_exact(2)
                     .map(|b| f16::from_bits(u16::from_le_bytes([b[0],b[1]]))).collect();
@@ -3054,9 +3055,10 @@ impl TransformerModel {
             }
         }}
         macro_rules! load_f32 { ($field:expr, $name:expr) => {
-            if let Some(&(off, _dtype, n)) = tensor_meta.get($name) {
+            if let Some(&(off, dtype, nbytes)) = tensor_meta.get($name) {
+                anyhow::ensure!(dtype == 0, "Unexpected dtype {} for F32 tensor {}", dtype, $name);
                 r.seek(SeekFrom::Start(data_start + off))?;
-                let mut bytes = vec![0u8; n * 4];
+                let mut bytes = vec![0u8; nbytes];
                 r.read_exact(&mut bytes)?;
                 let v: Vec<f32> = bytes.chunks_exact(4)
                     .map(|b| f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
@@ -3256,12 +3258,12 @@ impl TransformerModel {
 //  CPU math helpers
 // ─────────────────────────────────────────────────────────────
 fn gelu(x: f32) -> f32 {
-    let c = 0.7978845608f32;
+    let c = 0.797_884_6_f32;
     0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
 }
 
 fn gelu_grad(x: f32) -> f32 {
-    let c = 0.7978845608f32;
+    let c = 0.797_884_6_f32;
     let inner = c * (x + 0.044715 * x * x * x);
     let t = inner.tanh();
     let sech2 = 1.0 - t * t;
@@ -3293,7 +3295,7 @@ fn cpu_layernorm_stats(x: &[f32], g: &[f32], b: &[f32], t: usize, d: usize) -> (
 }
 
 fn cpu_layernorm_bwd(dy: &[f32], x: &[f32], mean: &[f32], rstd: &[f32], g: &[f32],
-                     t: usize, d: usize, dg: &mut Vec<f32>, db: &mut Vec<f32>) -> Vec<f32> {
+                     t: usize, d: usize, dg: &mut [f32], db: &mut [f32]) -> Vec<f32> {
     let mut dx = vec![0f32; t * d];
     let inv_d = 1.0 / d as f32;
     for i in 0..t {
@@ -3346,7 +3348,7 @@ fn cpu_matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> 
 }
 
 // acc[k, n] += A[m, k]^T @ B[m, n]
-fn cpu_matmul_acc_t(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, acc: &mut Vec<f32>) {
+fn cpu_matmul_acc_t(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, acc: &mut [f32]) {
     for p in 0..k {
         for i in 0..m {
             let av = a[i*k+p];
@@ -3357,7 +3359,7 @@ fn cpu_matmul_acc_t(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, acc: &mu
     }
 }
 
-fn adam_update_cpu(param: &mut Vec<f32>, grad: &[f32], m: &mut Vec<f32>, v: &mut Vec<f32>,
+fn adam_update_cpu(param: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32],
                    lr: f32, bc1: f32, bc2: f32, eps: f32) {
     let b1 = 0.9f32; let b2 = 0.999f32;
     for i in 0..param.len() {
@@ -3386,7 +3388,9 @@ pub fn pretrain_from_files(
         .ok().and_then(|s| s.parse().ok()).unwrap_or(PRETRAIN_EPOCHS);
     let warmup_steps: usize = std::env::var("ARIA_WARMUP")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
-    let batch_size = PRETRAIN_BATCH_SIZE;
+    let batch_size: usize = std::env::var("ARIA_BATCH_SIZE")
+        .ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0)
+        .unwrap_or(PRETRAIN_BATCH_SIZE);
     let max_len    = MAX_TOKENS_PER_SEQ;
     let min_len    = MIN_TOKENS_PER_SEQ;
 
@@ -3403,7 +3407,7 @@ pub fn pretrain_from_files(
     println!("Sequences: {}", n);
 
     let mut rng = rand::thread_rng();
-    let n_batches = (n + batch_size - 1) / batch_size;
+    let n_batches = n.div_ceil(batch_size);
     let total_steps = epochs * n_batches;
     let warmup_steps = warmup_steps.min(total_steps / 4).max(100);
 
@@ -3483,7 +3487,7 @@ pub fn pretrain_from_files(
             epoch_batches += 1;
             global_batches += 1;
 
-            if global_batches % CHECKPOINT_EVERY_BATCHES == 0 {
+            if global_batches.is_multiple_of(CHECKPOINT_EVERY_BATCHES) {
                 let periodic_path = format!("{}.{}_batches.gguf", checkpoint_path, global_batches);
                 println!("\n  Saving periodic checkpoint at {} batches -> {}", global_batches, periodic_path);
                 model.save_checkpoint(&periodic_path, tokenizer).ok();
@@ -3653,7 +3657,7 @@ fn build_seq_cache_streaming(
                     }
 
                     // record offset in index
-                    let offset = cache_w.seek(SeekFrom::Current(0))?;
+                    let offset = cache_w.stream_position()?;
                     idx_w.write_all(&offset.to_le_bytes())?;
                     idx_w.write_all(&(ids.len() as u32).to_le_bytes())?;
                     idx_w.write_all(&file_id.to_le_bytes())?;
@@ -3666,7 +3670,7 @@ fn build_seq_cache_streaming(
                     for &m in &mask { cache_w.write_all(&m.to_bits().to_le_bytes())?; }
 
                     count += 1;
-                    if count % 100_000 == 0 {
+                    if count.is_multiple_of(100_000) {
                         println!("  cached {} sequences...", count);
                     }
                 } else {
@@ -3755,7 +3759,7 @@ fn build_seq_index(cache_path: &str, index_path: &str) -> anyhow::Result<()> {
 
     let mut buf4 = [0u8; 4];
     for _ in 0..n {
-        let offset = f.seek(SeekFrom::Current(0))?;
+        let offset = f.stream_position()?;
         idx.write_all(&offset.to_le_bytes())?;
 
         f.read_exact(&mut buf4)?;

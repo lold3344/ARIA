@@ -1,5 +1,6 @@
-/// LoRA (Low-Rank Adaptation) support for ARIA Transformer
-/// Allows efficient fine-tuning with ~1% trainable parameters
+//! LoRA (Low-Rank Adaptation) support for ARIA Transformer
+//! Allows efficient fine-tuning with ~1% trainable parameters
+#![allow(dead_code)]
 
 use cudarc::driver::CudaSlice;
 use half::f16;

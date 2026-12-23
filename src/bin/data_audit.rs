@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        if total % 100_000 == 0 {
+        if total.is_multiple_of(100_000) {
             println!("processed {} lines", total);
         }
     }
