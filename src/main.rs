@@ -75,27 +75,28 @@ fn main() -> anyhow::Result<()> {
     let session_id = Uuid::new_v4().to_string();
     println!("Session ID: {}\n", session_id);
 
-    let checkpoint_path = "aria json/aria_checkpoint.gguf";
+    let checkpoint_path = std::env::var("ARIA_CHECKPOINT")
+        .unwrap_or_else(|_| "aria json/aria_checkpoint.gguf".to_string());
     let continue_train = std::env::var("ARIA_CONTINUE_TRAIN").is_ok();
 
-    let (mut model, mut tokenizer) = if std::path::Path::new(checkpoint_path).exists() && !continue_train {
+    let (mut model, mut tokenizer) = if std::path::Path::new(&checkpoint_path).exists() && !continue_train {
         println!("Loading checkpoint...");
-        let (m, t) = TransformerModel::load_checkpoint(checkpoint_path)?;
+        let (m, t) = TransformerModel::load_checkpoint(&checkpoint_path)?;
         println!("Checkpoint loaded. Vocabulary: {}\n", t.vocab_size());
         (m, t)
-    } else if std::path::Path::new(checkpoint_path).exists() && continue_train {
+    } else if std::path::Path::new(&checkpoint_path).exists() && continue_train {
         println!("Loading checkpoint for continued training...");
-        let (mut m, mut t) = TransformerModel::load_checkpoint(checkpoint_path)?;
+        let (mut m, mut t) = TransformerModel::load_checkpoint(&checkpoint_path)?;
         println!("Checkpoint loaded. Continuing training...\n");
         // In interactive continue mode, use all available datasets.
         let all_files = crate::transformer_cuda::list_jsonl_files(data_dir).unwrap_or_default();
-        crate::transformer_cuda::pretrain_from_files(&mut m, &mut t, data_dir, &all_files, checkpoint_path).ok();
-        m.save_checkpoint(checkpoint_path, &t).ok();
+        crate::transformer_cuda::pretrain_from_files(&mut m, &mut t, data_dir, &all_files, &checkpoint_path).ok();
+        m.save_checkpoint(&checkpoint_path, &t).ok();
         (m, t)
     } else {
         let mut t = Tokenizer::new();
-        let m = train_fresh(&mut t, data_dir, checkpoint_path)?;
-        m.save_checkpoint(checkpoint_path, &t).ok();
+        let m = train_fresh(&mut t, data_dir, &checkpoint_path)?;
+        m.save_checkpoint(&checkpoint_path, &t).ok();
         (m, t)
     };
 

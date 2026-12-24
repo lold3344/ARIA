@@ -4,14 +4,15 @@ use aria::transformer_cuda::TransformerModel;
 use std::path::PathBuf;
 
 const DEFAULT_DATASETS: &[&str] = &[
-    "arithmetic.jsonl",
-    "combined_all.jsonl",
+    "instruct_ru.jsonl",
     "sberquad.jsonl",
     "dataset_rus_converted.jsonl",
     "russian_facts_qa.jsonl",
     "turbo_alpaca.jsonl",
+    "arithmetic.jsonl",
     "instruct_gpt4.jsonl",
     "roleplay.jsonl",
+    "roleplay2.jsonl",
 ];
 
 fn main() -> anyhow::Result<()> {

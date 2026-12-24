@@ -111,13 +111,16 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "aria json/aria_checkpoint.gguf".to_string());
     // Tokenizer is embedded in the GGUF checkpoint.
 
-    let small_model = std::env::var("ARIA_MODEL_PRESET").as_deref() == Ok("small-900k");
-    let (d_model, num_heads, num_layers, ffn_dim) = if small_model {
-        (128, 4, 3, 512)
-    } else {
-        (896, 14, 20, 3584)
+    let preset = std::env::var("ARIA_MODEL_PRESET").unwrap_or_else(|_| "large".to_string());
+    let small_model = preset == "small-900k";
+    let ten_m_model = preset == "10m";
+    let (d_model, num_heads, num_layers, ffn_dim) = match preset.as_str() {
+        "small-900k" => (128, 4, 3, 512),
+        // 2048 vocab: approximately 9.6M parameters, with 6 transformer blocks.
+        "10m" => (352, 8, 6, 1408),
+        _ => (896, 14, 20, 3584),
     };
-    if small_model && !std::path::Path::new(&checkpoint_path).exists() {
+    if (small_model || ten_m_model) && !std::path::Path::new(&checkpoint_path).exists() {
         std::fs::create_dir_all(std::path::Path::new(&checkpoint_path).parent().unwrap_or(std::path::Path::new(".")))?;
     }
     let max_seq = aria::transformer_cuda::MAX_TOKENS_PER_SEQ;
@@ -140,7 +143,11 @@ fn main() -> anyhow::Result<()> {
         .ok().and_then(|s| s.parse().ok()).unwrap_or(2_000_000);
 
     println!("Building vocabulary from selected datasets (max {} records)...", vocab_lines);
-    let mut tokenizer = if small_model { Tokenizer::with_vocab(2_048) } else { Tokenizer::new() };
+    let mut tokenizer = if small_model || ten_m_model {
+        Tokenizer::with_vocab(2_048)
+    } else {
+        Tokenizer::new()
+    };
     feed_tokenizer(data_dir, &selected_files, &mut tokenizer, vocab_lines)?;
     tokenizer.freeze();
     let vocab_size = tokenizer.vocab_size();

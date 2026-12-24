@@ -4,9 +4,10 @@ use aria::transformer_cuda::TransformerModel;
 use std::time::Instant;
 
 fn main() -> anyhow::Result<()> {
-    let model_path = "aria json/aria_checkpoint.gguf";
+    let model_path = std::env::var("ARIA_CHECKPOINT")
+        .unwrap_or_else(|_| "aria json/aria_checkpoint.gguf".to_string());
 
-    let (mut model, tokenizer) = TransformerModel::load_checkpoint(model_path)?;
+    let (mut model, tokenizer) = TransformerModel::load_checkpoint(&model_path)?;
     model.free_training_buffers();
 
     let cases = [
