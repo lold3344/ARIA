@@ -327,6 +327,58 @@ fn cfg_reduce(n: usize) -> LaunchConfig {
 }
 
 // ──────────────────────────────────────────────────────────────
+//  Decoding guards
+// ──────────────────────────────────────────────────────────────
+// Numeric ids of the tokenizer's reserved tokens. They are duplicated here as
+// plain numbers on purpose: this module must not depend on tokenizer internals.
+// They mirror PAD = 0, UNK = 1, START = 2, END = 3 and SPACE = 4 in the
+// tokenizer module; keep them in sync if those reserved ids ever move.
+const TOK_PAD:   usize = 0;
+const TOK_UNK:   usize = 1;
+const TOK_START: usize = 2;
+const TOK_END:   usize = 3;
+const TOK_SPACE: usize = 4;
+
+// Number of consecutive whitespace tokens after which generation is treated as
+// degenerate and stopped.
+const MAX_CONSECUTIVE_WHITESPACE: usize = 4;
+
+// A token whose text is empty or blank. The dedicated space token decodes to a
+// literal space and the padding token has no text at all, so a run of them
+// renders as an empty answer instead of visible output.
+fn is_whitespace_token(id: usize) -> bool {
+    id == TOK_SPACE || id == TOK_PAD
+}
+
+// A reserved control token that is never legitimate generated text.
+fn is_control_token(id: usize) -> bool {
+    id == TOK_PAD || id == TOK_UNK || id == TOK_START || id == TOK_END
+}
+
+// Tracks degenerate decoding runs. `observe` returns false when the loop should
+// stop, so a sampling loop cannot spin on blank output until the token cap.
+struct DegenerateRunGuard {
+    whitespace_run: usize,
+}
+
+impl DegenerateRunGuard {
+    fn new() -> Self {
+        Self { whitespace_run: 0 }
+    }
+
+    fn observe(&mut self, id: usize) -> bool {
+        if is_control_token(id) { return false; }
+        if is_whitespace_token(id) {
+            self.whitespace_run += 1;
+            if self.whitespace_run >= MAX_CONSECUTIVE_WHITESPACE { return false; }
+        } else {
+            self.whitespace_run = 0;
+        }
+        true
+    }
+}
+
+// ──────────────────────────────────────────────────────────────
 //  impl LSTMModelCuda
 // ──────────────────────────────────────────────────────────────
 impl LSTMModelCuda {
@@ -968,16 +1020,35 @@ impl LSTMModelCuda {
 
     // ── Sampling ──────────────────────────────────────────────────────────
     pub fn sample_greedy(&self, logits: &[f32]) -> usize {
-        logits.iter().enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .map(|(i, _)| i).unwrap_or(0)
+        // NaN and infinite logits are skipped rather than compared: -inf is what the
+        // constraint mask writes, and NaN means the forward pass produced a bad value.
+        // total_cmp gives a total order for the values that remain, so ties on equal
+        // logits resolve to the smallest id (strict comparison, ascending scan).
+        let mut best_id  = 0usize;
+        let mut best_val = 0.0f32;
+        let mut found    = false;
+        for (id, &v) in logits.iter().enumerate() {
+            if !v.is_finite() { continue; }
+            if !found || v.total_cmp(&best_val).is_gt() {
+                best_val = v;
+                best_id  = id;
+                found    = true;
+            }
+        }
+        if found { best_id } else { 0 }
     }
 
     pub fn sample_top_k(&self, logits: &[f32], temperature: f32, top_k: usize) -> usize {
         let temp = temperature.max(0.05);
-        let scaled: Vec<f32> = logits.iter().map(|x| x / temp).collect();
-        let mut indexed: Vec<(usize, f32)> = scaled.iter().copied().enumerate().collect();
-        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Only finite candidates may be sampled; the scale is applied before the check
+        // so an overflow to infinity is filtered out as well.
+        let mut indexed: Vec<(usize, f32)> = logits.iter()
+            .enumerate()
+            .map(|(i, &v)| (i, v / temp))
+            .filter(|(_, v)| v.is_finite())
+            .collect();
+        if indexed.is_empty() { return 0; }
+        indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let k = top_k.min(indexed.len()).max(1);
         let top: Vec<(usize, f32)> = indexed.into_iter().take(k).collect();
         let mx = top[0].1;
@@ -996,9 +1067,13 @@ impl LSTMModelCuda {
     pub fn sample_top_p(&self, logits: &[f32], temperature: f32, top_p: f32) -> usize {
 
         let temp = temperature.max(0.05);
-        let scaled: Vec<f32> = logits.iter().map(|x| x / temp).collect();
-        let mut indexed: Vec<(usize, f32)> = scaled.iter().copied().enumerate().collect();
-        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut indexed: Vec<(usize, f32)> = logits.iter()
+            .enumerate()
+            .map(|(i, &v)| (i, v / temp))
+            .filter(|(_, v)| v.is_finite())
+            .collect();
+        if indexed.is_empty() { return 0; }
+        indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let mx = indexed[0].1;
         let exps: Vec<f32> = indexed.iter().map(|(_, v)| (v - mx).exp()).collect();
         let sum: f32 = exps.iter().sum();
@@ -1024,7 +1099,9 @@ impl LSTMModelCuda {
 
     // ── Decoding ──────────────────────────────────────────────────────────
     fn apply_repetition_penalty(logits: &mut [f32], history: &[usize], penalty: f32) {
-        if penalty <= 1.0 { return; }
+        // Written as a positive test so a NaN penalty disables the penalty instead of
+        // multiplying every logged token by NaN.
+        if !(penalty > 1.0) { return; }
         for &id in history {
             if id < logits.len() && logits[id] > 0.0 {
                 logits[id] /= penalty;
@@ -1036,11 +1113,12 @@ impl LSTMModelCuda {
 
     pub fn decode_greedy(&self, tokenizer: &mut Tokenizer, prompt: &str, max_tokens: usize) -> String {
         let mut tokens = tokenizer.encode_prompt(prompt);
-        if tokens.len() < 2 { tokens.push(3); }
+        if tokens.len() < 2 { tokens.push(TOK_END); }
         let input = &tokens[..tokens.len().saturating_sub(1)];
         let (_, mut state) = self.forward_seq(input);
         let mut generated: Vec<usize> = Vec::new();
         let mut last_logits = vec![0.0f32; self.vocab_size];
+        let mut guard = DegenerateRunGuard::new();
         for _ in 0..max_tokens {
             let (logits, new_state) = if generated.is_empty() {
                 self.forward_seq(&tokens)
@@ -1052,7 +1130,9 @@ impl LSTMModelCuda {
             let mut masked = last_logits.clone();
             tokenizer.mask_logits(&mut masked);
             let id = self.sample_greedy(&masked);
-            if id == 0 || id == 3 || id >= tokenizer.vocab_size() { break; }
+            // Stop on padding/unknown/start/end and on a run of blank tokens, so a
+            // degenerate argmax cannot repeat the space token until the cap.
+            if id >= tokenizer.vocab_size() || !guard.observe(id) { break; }
             generated.push(id);
         }
         tokenizer.decode(&generated)
@@ -1062,11 +1142,12 @@ impl LSTMModelCuda {
                         k: usize, temperature: f32, repetition_penalty: f32) -> String
     {
         let mut tokens = tokenizer.encode_prompt(prompt);
-        if tokens.len() < 2 { tokens.push(3); }
+        if tokens.len() < 2 { tokens.push(TOK_END); }
         let input = &tokens[..tokens.len().saturating_sub(1)];
         let (_, mut state) = self.forward_seq(input);
         let mut generated: Vec<usize> = Vec::new();
         let mut last_logits = vec![0.0f32; self.vocab_size];
+        let mut guard = DegenerateRunGuard::new();
         for _ in 0..max_tokens {
             let (logits, new_state) = if generated.is_empty() {
                 self.forward_seq(&tokens)
@@ -1079,7 +1160,8 @@ impl LSTMModelCuda {
             tokenizer.mask_logits(&mut masked);
             Self::apply_repetition_penalty(&mut masked, &generated, repetition_penalty);
             let id = self.sample_top_k(&masked, temperature, k);
-            if id == 0 || id == 3 || id >= tokenizer.vocab_size() { break; }
+            // Same degenerate-run stop as the greedy loop.
+            if id >= tokenizer.vocab_size() || !guard.observe(id) { break; }
             generated.push(id);
         }
         tokenizer.decode(&generated)

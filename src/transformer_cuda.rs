@@ -126,8 +126,9 @@ const KERNEL_NAMES: &[&str] = &[
     "add_inplace", "copy_f16", "zero_f16", "zero_f32",
     "mha_scores", "mha_context", "mha_dv", "mha_dattn", "mha_dq", "mha_dk",
     "softmax_ce_masked", "bias_grad_f16_to_f32", "layer_norm_bwd_v2",
-    "adam_update_f16_from_f32", "adam_update_f32_from_f32", "embedding_bwd_f32", "pos_grad_add_f32",
-    "f32_to_f16_2d", "zero_scalar_f32",
+    "adam_update_f16_from_f32", "adam_update_f32_from_f32", "adam_update_f32_from_f16",
+    "embedding_bwd_f32", "pos_grad_add_f32",
+    "f32_to_f16_2d", "zero_scalar_f32", "zero_i32",
     "add_f16_to_f32",
     // LN backward optimized (no atomicAdd contention)
     "layer_norm_bwd_dx", "ln_param_grad", "gelu_bwd_overwrite",
@@ -194,6 +195,10 @@ struct TrFns {
     ln_bwd_v2:        cudarc::driver::CudaFunction,
     adam_f16_f32:    cudarc::driver::CudaFunction,
     adam_f32_f32:    cudarc::driver::CudaFunction,
+    // f16 grad → f32 master weight. The four weight matrices of every layer
+    // accumulate their gradients in f16 GEMM buffers, so they need this kernel.
+    adam_f32_f16:    cudarc::driver::CudaFunction,
+    zero_i32:        cudarc::driver::CudaFunction,
     emb_bwd_f32:      cudarc::driver::CudaFunction,
     pos_grad_f32:     cudarc::driver::CudaFunction,
     f32_to_f16_2d:    cudarc::driver::CudaFunction,
@@ -362,6 +367,7 @@ pub struct TransformerModel {
     d_logits:   CudaSlice<f16>,  // [max_T, vocab]
     loss_acc:   CudaSlice<f32>,  // [1]
     grad_norm_sq:    CudaSlice<f32>,  // [1] — accumulated ||g||^2 across all params
+    nonfinite_count: CudaSlice<i32>,  // [1] — elements the optimizer skipped this step (F-12)
     partial_norm_buf: CudaSlice<f32>, // scratch for norm_reduce per-block partials
     ids_buf:    CudaSlice<i32>,  // [MICRO_BATCH_N * max_seq_len]
     tgt_buf:    CudaSlice<i32>,  // [MICRO_BATCH_N * max_seq_len]
@@ -870,6 +876,8 @@ impl TransformerModel {
             ln_bwd_v2:       fn_!("layer_norm_bwd_v2"),
             adam_f16_f32:    fn_!("adam_update_f16_from_f32"),
             adam_f32_f32:    fn_!("adam_update_f32_from_f32"),
+            adam_f32_f16:    fn_!("adam_update_f32_from_f16"),
+            zero_i32:        fn_!("zero_i32"),
             emb_bwd_f32:     fn_!("embedding_bwd_f32"),
             pos_grad_f32:    fn_!("pos_grad_add_f32"),
             f32_to_f16_2d:   fn_!("f32_to_f16_2d"),
@@ -1019,6 +1027,7 @@ impl TransformerModel {
             d_logits:     z16m!(mbn * mt * vocab_size),
             loss_acc:     zf32!(1),
             grad_norm_sq: zf32!(1),
+            nonfinite_count: zi32!(1),
             // Sized for the largest grad tensor (embedding = vocab*d_model).
             // norm_reduce writes one partial float per 256-thread block.
             partial_norm_buf: zf32!((vocab_size * d_model).div_ceil(256) + 16),
@@ -1445,6 +1454,7 @@ impl TransformerModel {
         // Clipping scratch
         self.grad_norm_sq     = tiny_f32(&stream);
         self.partial_norm_buf = tiny_f32(&stream);
+        self.nonfinite_count  = tiny_i32(&stream);
 
         stream.synchronize().ok();
     }
@@ -2630,7 +2640,26 @@ impl TransformerModel {
                 .launch(cfg).unwrap(); }
         }
 
-        // ── GRADIENT CLIPPING (global L2 norm ≤ 0.5) ─────────────
+        // ── NON-FINITE COUNTER RESET (F-12) ─────────────────────
+        // The optimizer kernels bump this counter (atomically) for every element
+        // whose gradient or update is not finite, instead of dropping it silently.
+        // It is read back once, after the update, and reported if it is non-zero.
+        unsafe { self.stream.launch_builder(&self.fns.zero_i32)
+            .arg(&mut self.nonfinite_count).arg(&1i32)
+            .launch(LaunchConfig { grid_dim: (1,1,1), block_dim: (1,1,1), shared_mem_bytes: 0 }).unwrap(); }
+
+        // ── GRADIENT CLIPPING (L2 norm ≤ 0.5, applied per tensor) ─
+        // Clipping is per tensor, not global. Under Adam the update depends on the
+        // gradient only through m/sqrt(v), which is invariant to a positive scalar,
+        // so a single global factor never changed the update it appeared to guard.
+        // What a global factor did do is hide the spread between tensors: one
+        // spiking tensor dragged every well-scaled tensor — in particular the f16
+        // weight-gradient buffers — down with it, and once those buffers carry
+        // gradients of ordinary magnitude (F-02) a shared factor can push them into
+        // the f16 subnormal range, where entries flush to zero and are lost. Applied
+        // per tensor, the threshold actually bounds a spike in the tensor that
+        // produced it, leaves the f16 tensors untouched unless they are the
+        // offenders themselves, and the norm of every tensor becomes observable.
         const MAX_GRAD_NORM: f32 = 0.5;
 
         // Zero the accumulator scalar
@@ -2735,58 +2764,90 @@ impl TransformerModel {
             return 0.0;
         }
 
-        let clip_scale = if global_norm > MAX_GRAD_NORM {
-            MAX_GRAD_NORM / global_norm
-        } else {
-            1.0
-        };
+        // ── PER-TENSOR CLIPPING (F-10) ────────────────────────────
+        // Each tensor is measured and, if necessary, rescaled on its own. A tensor
+        // that spikes no longer drags the other tensors — in particular the f16
+        // weight-gradient buffers — down with it, and the norm of every offending
+        // tensor is printed so the spread between tensors stays visible.
+        const MAX_CLIP_LOGS_PER_STEP: usize = 8;
+        let mut clipped_tensors = 0usize;
+        let mut suppressed_clip_logs = 0usize;
 
-        // Apply scale to every grad tensor when clip triggered
-        if clip_scale < 1.0 {
-            macro_rules! scale_g_f16 { ($g:expr) => {{
-                let n = ($g).len();
-                if n > 0 {
+        macro_rules! clip_tensor_f16 { ($name:expr, $g:expr) => {{
+            let n = ($g).len();
+            if n > 0 {
+                unsafe { self.stream.launch_builder(&self.fns.zero_scalar_f32)
+                    .arg(&mut self.grad_norm_sq)
+                    .launch(LaunchConfig { grid_dim: (1,1,1), block_dim: (1,1,1), shared_mem_bytes: 0 }).unwrap(); }
+                accum_norm_f16!($g);
+                self.stream.synchronize().unwrap();
+                let nrm = self.stream.clone_dtoh(&self.grad_norm_sq).unwrap()[0].max(0.0).sqrt();
+                if nrm.is_finite() && nrm > MAX_GRAD_NORM {
+                    let s = MAX_GRAD_NORM / nrm;
+                    clipped_tensors += 1;
+                    if clipped_tensors <= MAX_CLIP_LOGS_PER_STEP {
+                        eprintln!("[CLIP] step {}: {} |g|={:.4} > {:.1} -> scaled by {:.3e}", step, $name, nrm, MAX_GRAD_NORM, s);
+                    } else { suppressed_clip_logs += 1; }
                     unsafe { self.stream.launch_builder(&self.fns.scale_f16)
-                        .arg(&mut ($g)).arg(&clip_scale).arg(&(n as i32))
+                        .arg(&mut ($g)).arg(&s).arg(&(n as i32))
                         .launch(cfg1d(n)).unwrap(); }
                 }
-            }}}
-            macro_rules! scale_g_f32 { ($g:expr) => {{
-                let n = ($g).len();
-                if n > 0 {
-                    unsafe { self.stream.launch_builder(&self.fns.scale_f32)
-                        .arg(&mut ($g)).arg(&clip_scale).arg(&(n as i32))
-                        .launch(cfg1d(n)).unwrap(); }
-                }
-            }}}
-
-            scale_g_f32!(self.g_embed);
-            scale_g_f32!(self.g_pos);
-            scale_g_f32!(self.g_ln_f_g);
-            scale_g_f32!(self.g_ln_f_b);
-            for li in 0..nl {
-                scale_g_f16!(self.grads[li].g_w_qkv);
-                scale_g_f16!(self.grads[li].g_w_out);
-                scale_g_f16!(self.grads[li].g_w_ff1);
-                scale_g_f16!(self.grads[li].g_w_ff2);
-                scale_g_f32!(self.grads[li].g_b_qkv);
-                scale_g_f32!(self.grads[li].g_b_out);
-                scale_g_f32!(self.grads[li].g_b_ff1);
-                scale_g_f32!(self.grads[li].g_b_ff2);
-                scale_g_f32!(self.grads[li].g_ln1_g);
-                scale_g_f32!(self.grads[li].g_ln1_b);
-                scale_g_f32!(self.grads[li].g_ln2_g);
-                scale_g_f32!(self.grads[li].g_ln2_b);
             }
+        }}}
+        macro_rules! clip_tensor_f32 { ($name:expr, $g:expr) => {{
+            let n = ($g).len();
+            if n > 0 {
+                unsafe { self.stream.launch_builder(&self.fns.zero_scalar_f32)
+                    .arg(&mut self.grad_norm_sq)
+                    .launch(LaunchConfig { grid_dim: (1,1,1), block_dim: (1,1,1), shared_mem_bytes: 0 }).unwrap(); }
+                accum_norm_f32!($g);
+                self.stream.synchronize().unwrap();
+                let nrm = self.stream.clone_dtoh(&self.grad_norm_sq).unwrap()[0].max(0.0).sqrt();
+                if nrm.is_finite() && nrm > MAX_GRAD_NORM {
+                    let s = MAX_GRAD_NORM / nrm;
+                    clipped_tensors += 1;
+                    if clipped_tensors <= MAX_CLIP_LOGS_PER_STEP {
+                        eprintln!("[CLIP] step {}: {} |g|={:.4} > {:.1} -> scaled by {:.3e}", step, $name, nrm, MAX_GRAD_NORM, s);
+                    } else { suppressed_clip_logs += 1; }
+                    unsafe { self.stream.launch_builder(&self.fns.scale_f32)
+                        .arg(&mut ($g)).arg(&s).arg(&(n as i32))
+                        .launch(cfg1d(n)).unwrap(); }
+                }
+            }
+        }}}
+
+        clip_tensor_f32!("token_embd.weight", self.g_embed);
+        clip_tensor_f32!("position_embd.weight", self.g_pos);
+        clip_tensor_f32!("output_norm.weight", self.g_ln_f_g);
+        clip_tensor_f32!("output_norm.bias", self.g_ln_f_b);
+        for li in 0..nl {
+            clip_tensor_f16!(format!("blk.{}.attn_qkv.weight", li), self.grads[li].g_w_qkv);
+            clip_tensor_f16!(format!("blk.{}.attn_out.weight", li), self.grads[li].g_w_out);
+            clip_tensor_f16!(format!("blk.{}.ffn_up.weight", li), self.grads[li].g_w_ff1);
+            clip_tensor_f16!(format!("blk.{}.ffn_down.weight", li), self.grads[li].g_w_ff2);
+            clip_tensor_f32!(format!("blk.{}.attn_qkv.bias", li), self.grads[li].g_b_qkv);
+            clip_tensor_f32!(format!("blk.{}.attn_out.bias", li), self.grads[li].g_b_out);
+            clip_tensor_f32!(format!("blk.{}.ffn_up.bias", li), self.grads[li].g_b_ff1);
+            clip_tensor_f32!(format!("blk.{}.ffn_down.bias", li), self.grads[li].g_b_ff2);
+            clip_tensor_f32!(format!("blk.{}.attn_norm.weight", li), self.grads[li].g_ln1_g);
+            clip_tensor_f32!(format!("blk.{}.attn_norm.bias", li), self.grads[li].g_ln1_b);
+            clip_tensor_f32!(format!("blk.{}.ffn_norm.weight", li), self.grads[li].g_ln2_g);
+            clip_tensor_f32!(format!("blk.{}.ffn_norm.bias", li), self.grads[li].g_ln2_b);
+        }
+        if suppressed_clip_logs > 0 {
+            eprintln!("[CLIP] step {}: {} tensors clipped, {} further log lines suppressed",
+                      step, clipped_tensors, suppressed_clip_logs);
         }
 
         // ── ADAM UPDATE (FP32 master weights, f16 working copies) ─────
         // AdamW-style: update master fp32 copy, then copy back to f16 for forward.
+        // f32 gradients (embeddings, norms, biases) go to adam_update_f32_from_f32.
         macro_rules! adamw_master { ($p16:expr, $p32:expr, $m:expr, $v:expr, $g:expr) => {{
             let n = $p32.len();
             unsafe { self.stream.launch_builder(&self.fns.adam_f32_f32)
                 .arg(&mut $p32).arg(&mut $m).arg(&mut $v).arg(&$g)
                 .arg(&lr).arg(&0.9f32).arg(&0.999f32).arg(&eps).arg(&bc1).arg(&bc2).arg(&(n as i32))
+                .arg(&mut self.nonfinite_count)
                 .launch(cfg1d(n)).unwrap(); }
             // copy updated master -> f16 working weight
             unsafe { self.stream.launch_builder(&self.fns.f32_to_f16)
@@ -2804,14 +2865,18 @@ impl TransformerModel {
             let lp = &mut self.layers[li] as *mut TransformerLayer;
             let gp = &mut self.grads[li] as *mut GpuLayerGrad;
             unsafe {
+                // The four weight matrices accumulate their gradients in f16 GEMM
+                // buffers, so they must go through the f16-gradient kernel. Passing
+                // them to the f32 kernel silently reinterpreted pairs of halves as
+                // single floats (F-01) and froze 62% of the parameters.
                 macro_rules! adam_w { ($w:ident, $w_m:ident, $m:ident, $v:ident, $g:ident) => {{
                     let n = (*lp).$w_m.len();
-                    self.stream.launch_builder(&self.fns.adam_f32_f32).arg(&mut (*lp).$w_m).arg(&mut (*lp).$m).arg(&mut (*lp).$v).arg(&(*gp).$g).arg(&lr).arg(&0.9f32).arg(&0.999f32).arg(&eps).arg(&bc1).arg(&bc2).arg(&(n as i32)).launch(cfg1d(n)).unwrap();
+                    self.stream.launch_builder(&self.fns.adam_f32_f16).arg(&mut (*lp).$w_m).arg(&mut (*lp).$m).arg(&mut (*lp).$v).arg(&(*gp).$g).arg(&lr).arg(&0.9f32).arg(&0.999f32).arg(&eps).arg(&bc1).arg(&bc2).arg(&(n as i32)).arg(&mut self.nonfinite_count).launch(cfg1d(n)).unwrap();
                     self.stream.launch_builder(&self.fns.f32_to_f16).arg(&(*lp).$w_m).arg(&mut (*lp).$w).arg(&(n as i32)).launch(cfg1d(n)).unwrap();
                 }}}
                 macro_rules! adam_b { ($w:ident, $w_m:ident, $m:ident, $v:ident, $g:ident) => {{
                     let n = (*lp).$w_m.len();
-                    self.stream.launch_builder(&self.fns.adam_f32_f32).arg(&mut (*lp).$w_m).arg(&mut (*lp).$m).arg(&mut (*lp).$v).arg(&(*gp).$g).arg(&lr).arg(&0.9f32).arg(&0.999f32).arg(&eps).arg(&bc1).arg(&bc2).arg(&(n as i32)).launch(cfg1d(n)).unwrap();
+                    self.stream.launch_builder(&self.fns.adam_f32_f32).arg(&mut (*lp).$w_m).arg(&mut (*lp).$m).arg(&mut (*lp).$v).arg(&(*gp).$g).arg(&lr).arg(&0.9f32).arg(&0.999f32).arg(&eps).arg(&bc1).arg(&bc2).arg(&(n as i32)).arg(&mut self.nonfinite_count).launch(cfg1d(n)).unwrap();
                     self.stream.launch_builder(&self.fns.f32_to_f16).arg(&(*lp).$w_m).arg(&mut (*lp).$w).arg(&(n as i32)).launch(cfg1d(n)).unwrap();
                 }}}
                 adam_w!(w_qkv, w_qkv_master, m_w_qkv, v_w_qkv, g_w_qkv);
@@ -2830,6 +2895,19 @@ impl TransformerModel {
         }
 
         self.stream.synchronize().unwrap();
+
+        // Report the non-finite elements the optimizer had to skip (F-12).
+        {
+            let nf: Vec<i32> = self.stream.clone_dtoh(&self.nonfinite_count).unwrap();
+            let nf = nf.first().copied().unwrap_or(0);
+            if nf > 0 {
+                eprintln!("[WARN] step {}: optimizer skipped {} non-finite gradient elements", step, nf);
+                if nf > 1_000_000 {
+                    eprintln!("[WARN] step {}: more than 1e6 non-finite gradient elements — the weights are diverging", step);
+                }
+            }
+        }
+
         // Read accumulated loss from GPU (single transfer for the whole batch)
         let lv: Vec<f32> = self.stream.clone_dtoh(&self.loss_acc).unwrap();
         // Normalize by token count, not sequence count — CE is summed per token.
@@ -3528,13 +3606,6 @@ pub fn pretrain_from_files(
 // ─────────────────────────────────────────────────────────────
 //  Sequence cache I/O (same binary format as model_cuda.rs)
 // ─────────────────────────────────────────────────────────────
-// streams directly to disk — no RAM buffer regardless of dataset size
-fn build_seq_cache(tok: &mut Tokenizer, data_dir: &str, max_len: usize, min_len: usize, max_seqs: usize)
-    -> anyhow::Result<Vec<(Vec<usize>, Vec<f32>)>>
-{
-    panic!("build_seq_cache should not be called directly — use build_seq_cache_streaming");
-}
-
 /// Build or verify the sequence cache before allocating the CUDA model.
 /// Returns `(cache_path, index_path, total_sequences)`.
 pub fn prepare_seq_cache(
@@ -3697,80 +3768,11 @@ fn build_seq_cache_streaming(
     Ok(count)
 }
 
-fn save_seq_cache(path: &str, seqs: &[(Vec<usize>, Vec<f32>)]) -> anyhow::Result<()> {
-    use std::io::Write;
-    let mut f = std::io::BufWriter::new(fs::File::create(path)?);
-    let n = seqs.len() as u64;
-    f.write_all(&n.to_le_bytes())?;
-    for (ids, mask) in seqs {
-        let len = ids.len() as u32;
-        f.write_all(&len.to_le_bytes())?;
-        for &id in ids { f.write_all(&(id as u32).to_le_bytes())?; }
-        for &m in mask { f.write_all(&m.to_bits().to_le_bytes())?; }
-    }
-    Ok(())
-}
-
-fn load_seq_cache(path: &str) -> anyhow::Result<Vec<(Vec<usize>, Vec<f32>)>> {
-    use std::io::Read;
-    let mut f = std::io::BufReader::new(fs::File::open(path)?);
-    let mut buf8 = [0u8; 8];
-    f.read_exact(&mut buf8)?;
-    let n = u64::from_le_bytes(buf8) as usize;
-    let mut seqs = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut buf4 = [0u8; 4];
-        f.read_exact(&mut buf4)?;
-        let len = u32::from_le_bytes(buf4) as usize;
-        let mut ids = Vec::with_capacity(len);
-        let mut mask = Vec::with_capacity(len);
-        for _ in 0..len {
-            f.read_exact(&mut buf4)?;
-            ids.push(u32::from_le_bytes(buf4) as usize);
-        }
-        for _ in 0..len {
-            f.read_exact(&mut buf4)?;
-            mask.push(f32::from_bits(u32::from_le_bytes(buf4)));
-        }
-        seqs.push((ids, mask));
-    }
-    Ok(seqs)
-}
-
 /// Index entry linking a cached sequence back to its source file and line.
 #[derive(Clone, Debug)]
 pub struct SeqSourceInfo {
     pub file_id: u32,
     pub line_no: u32,
-}
-
-// Index format: u64 count, then per seq: u64 byte_offset, u32 seq_len, u32 file_id, u32 line_no
-fn build_seq_index(cache_path: &str, index_path: &str) -> anyhow::Result<()> {
-    use std::io::{Read, Write, Seek, SeekFrom};
-    let mut f = std::io::BufReader::new(fs::File::open(cache_path)?);
-    let mut idx = std::io::BufWriter::new(fs::File::create(index_path)?);
-
-    let mut buf8 = [0u8; 8];
-    f.read_exact(&mut buf8)?;
-    let n = u64::from_le_bytes(buf8) as usize;
-
-    // placeholder for count
-    idx.write_all(&(n as u64).to_le_bytes())?;
-
-    let mut buf4 = [0u8; 4];
-    for _ in 0..n {
-        let offset = f.stream_position()?;
-        idx.write_all(&offset.to_le_bytes())?;
-
-        f.read_exact(&mut buf4)?;
-        let len = u32::from_le_bytes(buf4) as usize;
-        idx.write_all(&(len as u32).to_le_bytes())?;
-
-        // skip ids + mask (len * 4 bytes each)
-        let skip = (len * 4 * 2) as i64;
-        f.seek(SeekFrom::Current(skip))?;
-    }
-    Ok(())
 }
 
 fn load_seq_index(index_path: &str) -> anyhow::Result<Vec<u64>> {
@@ -3827,25 +3829,6 @@ pub fn load_seq_sources(index_path: &str) -> anyhow::Result<Vec<SeqSourceInfo>> 
         sources.push(SeqSourceInfo { file_id, line_no });
     }
     Ok(sources)
-}
-
-fn read_seq_at(f: &mut std::io::BufReader<fs::File>, offset: u64) -> anyhow::Result<(Vec<usize>, Vec<f32>)> {
-    use std::io::{Read, Seek, SeekFrom};
-    f.seek(SeekFrom::Start(offset))?;
-    let mut buf4 = [0u8; 4];
-    f.read_exact(&mut buf4)?;
-    let len = u32::from_le_bytes(buf4) as usize;
-    let mut ids = Vec::with_capacity(len);
-    let mut mask = Vec::with_capacity(len);
-    for _ in 0..len {
-        f.read_exact(&mut buf4)?;
-        ids.push(u32::from_le_bytes(buf4) as usize);
-    }
-    for _ in 0..len {
-        f.read_exact(&mut buf4)?;
-        mask.push(f32::from_bits(u32::from_le_bytes(buf4)));
-    }
-    Ok((ids, mask))
 }
 
 fn read_seq_mmap(data: &[u8], offset: u64, max_len: usize) -> (Vec<usize>, Vec<f32>) {

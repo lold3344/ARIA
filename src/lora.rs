@@ -15,6 +15,17 @@ pub struct LoraConfig {
 
 impl LoraConfig {
     pub fn new(rank: usize, alpha: f32) -> Self {
+        if rank == 0 {
+            eprintln!("[lora] LoraConfig::new: rank 0 requested — adapters are empty and contribute nothing");
+        }
+        // A NaN or negative alpha propagates into every adapter output through
+        // scale(); reject it here rather than poisoning the forward pass.
+        let alpha = if alpha.is_finite() && alpha >= 0.0 {
+            alpha
+        } else {
+            eprintln!("[lora] LoraConfig::new: alpha {alpha} is not finite and non-negative; using rank ({rank})");
+            rank as f32
+        };
         LoraConfig {
             rank,
             alpha,
@@ -24,7 +35,10 @@ impl LoraConfig {
 
     pub fn scale(&self) -> f32 {
         if self.rank > 0 {
-            self.alpha / self.rank as f32
+            let s = self.alpha / self.rank as f32;
+            // Struct literals bypass `new`, so guard here too: a NaN scale would
+            // spread NaN through every adapter output with no diagnostic.
+            if s.is_finite() { s } else { 1.0 }
         } else {
             1.0
         }
@@ -84,10 +98,11 @@ impl ModelLoraAdapters {
         // Out: rank*d_model + d_model*rank
         // FF1: rank*d_model + ffn_dim*rank
         // FF2: rank*ffn_dim + d_model*rank
-        let per_layer = rank * d_model * 2          // a_qkv + b_qkv
-                      + rank * d_model * 2          // a_out + b_out
-                      + rank * d_model + rank * ffn_dim  // ff1
-                      + rank * ffn_dim + rank * d_model; // ff2
+        // This must match the allocations in init_kaiming_zeros exactly.
+        let per_layer = rank * d_model + 3 * d_model * rank  // a_qkv + b_qkv
+                      + rank * d_model + d_model * rank      // a_out + b_out
+                      + rank * d_model + rank * ffn_dim      // ff1
+                      + rank * ffn_dim + rank * d_model;     // ff2
 
         per_layer * self.layers.len()
     }
@@ -106,7 +121,20 @@ impl LayerLoraAdapters {
         let mut rng = rand::thread_rng();
 
         // Kaiming uniform: scale = sqrt(6 / fan_in)
-        let kaiming_scale = |fan_in: usize| (6.0 / fan_in as f32).sqrt();
+        // fan_in == 0 would make this infinite and silently upload inf/NaN
+        // adapters to the device, where every GEMM using them would produce NaN.
+        let kaiming_scale = |fan_in: usize| -> f32 {
+            if fan_in == 0 {
+                eprintln!("[lora] init_kaiming_zeros: fan_in is zero, Kaiming bound is undefined; using 1.0");
+                1.0
+            } else {
+                (6.0 / fan_in as f32).sqrt()
+            }
+        };
+
+        if rank == 0 {
+            eprintln!("[lora] init_kaiming_zeros: rank 0 requested — adapters will be empty");
+        }
 
         // A matrices: Kaiming uniform initialization
         let a_qkv_data: Vec<f32> = (0..rank * d_model)
@@ -128,8 +156,24 @@ impl LayerLoraAdapters {
         let b_ff1_data = vec![0.0f32; ffn_dim * rank];
         let b_ff2_data = vec![0.0f32; d_model * rank];
 
-        // Convert to f16 and upload to GPU
-        let to_f16 = |v: &[f32]| v.iter().map(|&x| half::f16::from_f32(x)).collect::<Vec<_>>();
+        // Convert to f16 and upload to GPU.
+        // half::f16::from_f32 saturates an oversized value to ±inf and keeps
+        // NaN as-is; either one would be uploaded verbatim and turn the first
+        // forward pass into NaN with no diagnostic. Clamp and report instead.
+        let to_f16 = |v: &[f32]| -> Vec<f16> {
+            let mut clamped = 0usize;
+            let out: Vec<f16> = v.iter().map(|&x| {
+                let mut y = if x.is_nan() { 0.0 } else { x };
+                if y > f16::MAX.to_f32() { y = f16::MAX.to_f32(); }
+                if y < f16::MIN.to_f32() { y = f16::MIN.to_f32(); }
+                if y != x { clamped += 1; }
+                f16::from_f32(y)
+            }).collect();
+            if clamped > 0 {
+                eprintln!("[lora] init_kaiming_zeros: clamped {clamped} non-finite or out-of-range value(s) before f16 upload");
+            }
+            out
+        };
         let upload = |data: Vec<f16>| stream.clone_htod(&data).unwrap();
 
         // Adam moments (FP32): initialize to zero

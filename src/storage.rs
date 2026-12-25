@@ -68,17 +68,20 @@ impl EncryptionManager {
         let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.key));
         
         let nonce_raw = B64.decode(&envelope.nonce_b64)
-            .context("Invalid nonce")?;
+            .context("Nonce is not valid base64")?;
         let ciphertext_raw = B64.decode(&envelope.ciphertext_b64)
-            .context("Invalid ciphertext")?;
+            .context("Ciphertext is not valid base64")?;
 
         if nonce_raw.len() != 24 {
             anyhow::bail!("Nonce must be 24 bytes");
         }
 
+        // The AEAD error itself carries no detail, so name the two causes that matter.
         let plaintext = cipher
             .decrypt(XNonce::from_slice(&nonce_raw), ciphertext_raw.as_ref())
-            .map_err(|_| anyhow::anyhow!("Decryption failed"))?;
+            .map_err(|_| anyhow::anyhow!(
+                "Decryption failed: wrong key or corrupted nonce/ciphertext"
+            ))?;
 
         String::from_utf8(plaintext)
             .context("Invalid UTF-8 in decrypted text")
@@ -86,8 +89,13 @@ impl EncryptionManager {
 }
 
 pub fn get_current_timestamp() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => {
+            // A clock set before the epoch is the only way here; this used to
+            // degrade to a silent timestamp of 0.
+            eprintln!("storage: system clock is before the unix epoch ({e}); using timestamp 0");
+            0
+        }
+    }
 }

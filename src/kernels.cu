@@ -766,6 +766,13 @@ extern "C" __global__ void zero_f32(float* x, int n)
     x[i] = 0.0f;
 }
 
+// Zero int32 buffer (e.g. the non-finite gradient counter)
+extern "C" __global__ void zero_i32(int* x, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = 0;
+}
+
 // Multi-head attention scores: scores[h,qi,ki] = scale*dot(Q[h,qi],K[h,ki])
 // Grid: (H, T, 1)  Block: (T, 1, 1)  — T <= 256
 extern "C" __global__ void mha_scores(
@@ -1010,23 +1017,46 @@ extern "C" __global__ void adam_update_f16_from_f32(
 }
 
 // Adam update: f32 grad → f32 param (master weights), f32 moments
+// Non-finite gradient or result is counted in nonfinite_count instead of being skipped silently
 extern "C" __global__ void adam_update_f32_from_f32(
     float*       param,
     float*       m,
     float*       v,
     const float* grad,
     float lr, float b1, float b2, float eps, float bc1, float bc2,
-    int n)
+    int n, int* nonfinite_count)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float g  = grad[i];
-    if (!isfinite(g)) return;
+    if (!isfinite(g)) { atomicAdd(nonfinite_count, 1); return; }
     float m_ = b1*m[i] + (1.0f-b1)*g;
     float v_ = b2*v[i] + (1.0f-b2)*g*g;
     m[i] = m_; v[i] = v_;
     float p = param[i] - lr*(m_/bc1)/(__fsqrt_rn(v_/bc2)+eps);
-    if (!isfinite(p)) return;
+    if (!isfinite(p)) { atomicAdd(nonfinite_count, 1); return; }
+    param[i] = p;
+}
+
+// Adam update: f16 grad → f32 param (master weights), f32 moments
+// The f16 weight gradients are converted here, so no f32 copy of the gradient is needed
+extern "C" __global__ void adam_update_f32_from_f16(
+    float*        param,
+    float*        m,
+    float*        v,
+    const __half* grad,
+    float lr, float b1, float b2, float eps, float bc1, float bc2,
+    int n, int* nonfinite_count)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = __half2float(grad[i]);
+    if (!isfinite(g)) { atomicAdd(nonfinite_count, 1); return; }
+    float m_ = b1*m[i] + (1.0f-b1)*g;
+    float v_ = b2*v[i] + (1.0f-b2)*g*g;
+    m[i] = m_; v[i] = v_;
+    float p = param[i] - lr*(m_/bc1)/(__fsqrt_rn(v_/bc2)+eps);
+    if (!isfinite(p)) { atomicAdd(nonfinite_count, 1); return; }
     param[i] = p;
 }
 

@@ -1,15 +1,67 @@
 use rand::Rng;
 use serde_json::Value;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// ── non-finite diagnostics ───────────────────────────────────────────────────
+//
+// Numerical failure in this codebase used to present as a silent plateau.
+// Every discarded or degenerated value is therefore counted here and reported
+// at module level instead of being dropped without trace.
+
+static NONFINITE_LOGITS:  AtomicU64 = AtomicU64::new(0);
+static NONFINITE_ROWS:    AtomicU64 = AtomicU64::new(0);
+static NONFINITE_GRADS:   AtomicU64 = AtomicU64::new(0);
+static NONFINITE_ADAM:    AtomicU64 = AtomicU64::new(0);
+
+/// Count one occurrence and print on the first and on every thousandth.
+fn report(label: &str, counter: &'static AtomicU64) {
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n % 1000 == 0 {
+        eprintln!("[adaptive_softmax] {label} ({n} occurrence(s) so far)");
+    }
+}
+
+/// A logit the softmax cannot represent. `-inf` is legitimate (masked) and is
+/// left alone; NaN and `+inf` are not, and are replaced by `-inf` and the
+/// largest finite value respectively so that the row stays well defined.
+fn prep_logit(v: f32) -> f32 {
+    if v.is_nan() { f32::NEG_INFINITY }
+    else if v == f32::INFINITY { f32::MAX }
+    else { v }
+}
+
+fn is_bad_logit(v: f32) -> bool { v.is_nan() || v == f32::INFINITY }
 
 // ── math helpers ─────────────────────────────────────────────────────────────
 
 fn softmax(x: &[f32]) -> Vec<f32> {
-    let max = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = x.iter().map(|&v| (v - max).exp()).collect();
+    if x.is_empty() { return Vec::new(); }
+
+    let mut bad = false;
+    let mut max = f32::NEG_INFINITY;
+    for &v in x {
+        if is_bad_logit(v) { bad = true; }
+        let p = prep_logit(v);
+        if p > max { max = p; }
+    }
+    if bad { report("softmax: non-finite logit replaced", &NONFINITE_LOGITS); }
+
+    // Every entry masked out: no normaliser exists, and dividing by the old
+    // fallback of 1.0 produced a row of NaNs. Uniform is finite and stable.
+    if max == f32::NEG_INFINITY {
+        report("softmax: all logits non-finite, fell back to uniform", &NONFINITE_ROWS);
+        return vec![1.0 / x.len() as f32; x.len()];
+    }
+
+    let exps: Vec<f32> = x.iter().map(|&v| (prep_logit(v) - max).exp()).collect();
     let sum: f32 = exps.iter().sum();
-    let s = if sum > 0.0 { sum } else { 1.0 };
-    exps.iter().map(|e| e / s).collect()
+    if sum.is_finite() && sum > 0.0 {
+        exps.iter().map(|e| e / sum).collect()
+    } else {
+        report("softmax: degenerate normaliser, fell back to uniform", &NONFINITE_ROWS);
+        vec![1.0 / x.len() as f32; x.len()]
+    }
 }
 
 // w: [out x in], x: [in] → [out]  (single sample, inference only)
@@ -28,6 +80,9 @@ fn matvec(w: &[f32], x: &[f32], out: usize, inp: usize) -> Vec<f32> {
 // Parallelised over batch rows - each row is independent.
 fn matmul_batch(w: &[f32], x: &[f32], batch: usize, out: usize, inp: usize) -> Vec<f32> {
     let mut y = vec![0.0f32; batch * out];
+    // A zero-width tail (vocab below the head cut-off gives tail1_size = 0)
+    // would make par_chunks_mut panic on a zero chunk size.
+    if out == 0 || inp == 0 || batch == 0 { return y; }
     y.par_chunks_mut(out)
         .enumerate()
         .for_each(|(b, row)| {
@@ -44,6 +99,7 @@ fn matmul_batch(w: &[f32], x: &[f32], batch: usize, out: usize, inp: usize) -> V
 
 // Add bias in-place: y [batch x n] += bias [n]
 fn add_bias_batch(y: &mut [f32], bias: &[f32], batch: usize, n: usize) {
+    if n == 0 || batch == 0 { return; }
     y.par_chunks_mut(n).for_each(|row| {
         for i in 0..n { row[i] += bias[i]; }
     });
@@ -52,12 +108,38 @@ fn add_bias_batch(y: &mut [f32], bias: &[f32], batch: usize, n: usize) {
 
 // Softmax in-place over each row of x [batch x n]
 fn softmax_batch_inplace(x: &mut [f32], _batch: usize, n: usize) {
+    if n == 0 { return; }
     x.par_chunks_mut(n).for_each(|row| {
-        let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut bad = false;
+        let mut max = f32::NEG_INFINITY;
+        for &v in row.iter() {
+            if is_bad_logit(v) { bad = true; }
+            let p = prep_logit(v);
+            if p > max { max = p; }
+        }
+        if bad { report("softmax_batch_inplace: non-finite logit replaced", &NONFINITE_LOGITS); }
+
+        if max == f32::NEG_INFINITY {
+            // Whole row masked: a NaN row is useless, uniform is finite.
+            report("softmax_batch_inplace: row fully non-finite, fell back to uniform", &NONFINITE_ROWS);
+            let u = 1.0 / row.len() as f32;
+            for v in row.iter_mut() { *v = u; }
+            return;
+        }
+
         let mut sum = 0.0f32;
-        for v in row.iter_mut() { *v = (*v - max).exp(); sum += *v; }
-        let s = if sum > 0.0 { sum } else { 1.0 };
-        for v in row.iter_mut() { *v /= s; }
+        for v in row.iter_mut() {
+            let e = (prep_logit(*v) - max).exp();
+            *v = e;
+            sum += e;
+        }
+        if sum.is_finite() && sum > 0.0 {
+            for v in row.iter_mut() { *v /= sum; }
+        } else {
+            report("softmax_batch_inplace: degenerate normaliser, fell back to uniform", &NONFINITE_ROWS);
+            let u = 1.0 / row.len() as f32;
+            for v in row.iter_mut() { *v = u; }
+        }
     });
 }
 
@@ -66,6 +148,7 @@ fn softmax_batch_inplace(x: &mut [f32], _batch: usize, n: usize) {
 // Parallelised over output rows - each row i of g_w is independent.
 fn accum_weight_grad(g_w: &mut [f32], dy: &[f32], x: &[f32],
                      batch: usize, out: usize, inp: usize) {
+    if inp == 0 || out == 0 || batch == 0 { return; }
     g_w.par_chunks_mut(inp)
         .enumerate()
         .for_each(|(i, gwi)| {
@@ -89,6 +172,7 @@ fn accum_bias_grad(g_b: &mut [f32], dy: &[f32], batch: usize, out: usize) {
 // Parallelised over batch - each sample's dX slice is independent.
 fn backprop_linear(dx: &mut [f32], dy: &[f32], w: &[f32],
                    batch: usize, out: usize, inp: usize) {
+    if inp == 0 || out == 0 || batch == 0 { return; }
     dx.par_chunks_mut(inp)
         .enumerate()
         .for_each(|(b, dxb)| {
@@ -110,12 +194,51 @@ fn zeros(n: usize) -> Vec<f32> { vec![0.0f32; n] }
 
 fn adam_vec(p: &mut [f32], m: &mut [f32], v: &mut [f32], g: &[f32],
             lr: f32, b1: f32, b2: f32, eps: f32, bc1: f32, bc2: f32) {
-    for i in 0..p.len() {
-        m[i] = b1 * m[i] + (1.0 - b1) * g[i];
-        v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
+    // Bias correction must be strictly positive; a zero or negative value turns
+    // the update into inf/NaN for the whole tensor without any diagnostic.
+    if !(bc1 > 0.0) || !(bc2 > 0.0) || !bc1.is_finite() || !bc2.is_finite() {
+        report("adam_vec: invalid bias correction, step refused", &NONFINITE_ADAM);
+        return;
+    }
+    let n = p.len().min(m.len()).min(v.len()).min(g.len());
+    if n < p.len() {
+        report("adam_vec: buffer length mismatch, step truncated", &NONFINITE_ADAM);
+    }
+
+    for i in 0..n {
+        let gi = g[i];
+        // A single non-finite gradient would poison m, v and p for that element
+        // permanently. Skip the element, but count it instead of hiding it.
+        if !gi.is_finite() {
+            report("adam_vec: non-finite gradient element skipped", &NONFINITE_GRADS);
+            continue;
+        }
+
+        m[i] = b1 * m[i] + (1.0 - b1) * gi;
+        v[i] = b2 * v[i] + (1.0 - b2) * gi * gi;
+
+        // A moment already holding NaN from an earlier state never recovers on
+        // its own; reset it so the element can train again, and say so.
+        if !m[i].is_finite() || !v[i].is_finite() {
+            report("adam_vec: non-finite moment reset", &NONFINITE_ADAM);
+            m[i] = 0.0;
+            v[i] = 0.0;
+            continue;
+        }
+
         let mh = m[i] / bc1;
-        let vh = v[i] / bc2;
-        p[i] -= lr * mh / (vh.sqrt() + eps);
+        let vh = (v[i] / bc2).max(0.0);
+        let step = lr * mh / (vh.sqrt() + eps);
+        if step.is_finite() {
+            let np = p[i] - step;
+            if np.is_finite() {
+                p[i] = np;
+            } else {
+                report("adam_vec: update would make the parameter non-finite, skipped", &NONFINITE_ADAM);
+            }
+        } else {
+            report("adam_vec: non-finite update skipped", &NONFINITE_ADAM);
+        }
     }
 }
 
@@ -244,6 +367,21 @@ impl AdaptiveSoftmax {
         let ts1 = self.tail1_size;
         let ts2 = self.tail2_size;
 
+        // Empty batch: nothing to accumulate, and no shapes to check.
+        if batch == 0 {
+            return (0.0, Vec::new());
+        }
+
+        // Shape and index validation. An out-of-range target used to fall into
+        // the tail-2 branch and land in the *next* sample's gradient row, which
+        // corrupts training silently; fail loudly instead.
+        assert!(h_batch.len() >= batch * H,
+            "accum_batch: h_batch has {} values, need {}", h_batch.len(), batch * H);
+        assert!(targets.len() >= batch,
+            "accum_batch: targets has {} entries, need {}", targets.len(), batch);
+        assert_eq!(hs - 2 + ts1 + ts2, self.vocab,
+            "accum_batch: head+tail sizes do not sum to the vocabulary");
+
         // ── Forward ──────────────────────────────────────────────────────────
 
         let mut head_logits = matmul_batch(&self.w_head, h_batch, batch, hs, H);
@@ -277,6 +415,11 @@ impl AdaptiveSoftmax {
                 for k in 0..hs { d_head[base + k] = 0.0; }
                 continue;
             }
+
+            // Without this check a target >= vocab offsets into the neighbouring
+            // sample's gradient row instead of panicking on a slice bound.
+            assert!(t < self.vocab,
+                "accum_batch: target id {} outside vocabulary of {}", t, self.vocab);
 
             if t < self.head_size {
                 let p = head_logits[b * hs + t].max(1e-30);
@@ -346,7 +489,8 @@ impl AdaptiveSoftmax {
     }
 
     pub fn adam_update(&mut self, lr: f32) {
-        self.adam_step += 1;
+        // Saturating: an i32 wrap here would turn the bias correction negative.
+        self.adam_step = self.adam_step.saturating_add(1).max(1);
         let t   = self.adam_step;
         let b1  = 0.9f32; let b2 = 0.999f32; let eps = 1e-8f32;
         let bc1 = 1.0 - b1.powi(t);
@@ -411,13 +555,52 @@ impl AdaptiveSoftmax {
         let hs = head_size + 2;
         let H  = hidden;
 
+        // A truncated or misshapen weight vector used to be accepted here and
+        // then either panicked inside matvec or quietly read the wrong rows.
+        if hidden == 0 || vocab == 0 || dim1 == 0 || dim2 == 0
+            || head_size + tail1_size + tail2_size != vocab
+        {
+            eprintln!(
+                "[adaptive_softmax] from_json: inconsistent shard sizes \
+                 (head={head_size} tail1={tail1_size} tail2={tail2_size} vocab={vocab} \
+                 hidden={hidden} dim1={dim1} dim2={dim2})"
+            );
+            return None;
+        }
+
+        let w_head  = load_vec(&v["w_head"]);
+        let b_head  = load_vec(&v["b_head"]);
+        let w_proj1 = load_vec(&v["w_proj1"]);
+        let w_tail1 = load_vec(&v["w_tail1"]);
+        let b_tail1 = load_vec(&v["b_tail1"]);
+        let w_proj2 = load_vec(&v["w_proj2"]);
+        let w_tail2 = load_vec(&v["w_tail2"]);
+        let b_tail2 = load_vec(&v["b_tail2"]);
+
+        let mut sizes_ok = true;
+        fn check(name: &str, want: usize, got: usize, ok: &mut bool) {
+            if want != got {
+                eprintln!("[adaptive_softmax] from_json: {name} has {got} values, expected {want}");
+                *ok = false;
+            }
+        }
+        check("w_head",  hs  * H,           w_head.len(),  &mut sizes_ok);
+        check("b_head",  hs,                b_head.len(),  &mut sizes_ok);
+        check("w_proj1", dim1 * H,          w_proj1.len(), &mut sizes_ok);
+        check("w_tail1", tail1_size * dim1, w_tail1.len(), &mut sizes_ok);
+        check("b_tail1", tail1_size,        b_tail1.len(), &mut sizes_ok);
+        check("w_proj2", dim2 * H,          w_proj2.len(), &mut sizes_ok);
+        check("w_tail2", tail2_size * dim2, w_tail2.len(), &mut sizes_ok);
+        check("b_tail2", tail2_size,        b_tail2.len(), &mut sizes_ok);
+        if !sizes_ok { return None; }
+
         Some(Self {
             hidden, vocab, head_size, tail1_size, tail2_size, dim1, dim2,
-            w_head:  load_vec(&v["w_head"]),  b_head:  load_vec(&v["b_head"]),
-            w_proj1: load_vec(&v["w_proj1"]),
-            w_tail1: load_vec(&v["w_tail1"]), b_tail1: load_vec(&v["b_tail1"]),
-            w_proj2: load_vec(&v["w_proj2"]),
-            w_tail2: load_vec(&v["w_tail2"]), b_tail2: load_vec(&v["b_tail2"]),
+            w_head, b_head,
+            w_proj1,
+            w_tail1, b_tail1,
+            w_proj2,
+            w_tail2, b_tail2,
 
             g_w_head:  zeros(hs*H),               g_b_head:  zeros(hs),
             g_w_proj1: zeros(dim1*H),
@@ -434,7 +617,9 @@ impl AdaptiveSoftmax {
             m_w_tail2: zeros(tail2_size*dim2), v_w_tail2: zeros(tail2_size*dim2),
             m_b_tail2: zeros(tail2_size),      v_b_tail2: zeros(tail2_size),
 
-            adam_step: v["adam_step"].as_i64().unwrap_or(0) as i32,
+            // Clamped: an i64 -> i32 wrap here would make the step counter
+            // negative and corrupt the bias correction.
+            adam_step: v["adam_step"].as_i64().unwrap_or(0).clamp(0, i32::MAX as i64) as i32,
         })
     }
 }

@@ -197,22 +197,42 @@ impl LSTMModel {
         (logits, state)
     }
 
+    /// Index of the largest finite value; ties go to the smallest index.
+    /// Returns None when no value is finite (all NaN/-inf/badly masked).
+    fn argmax_index(logits: &Array1<f32>) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, &v) in logits.iter().enumerate() {
+            if !v.is_finite() { continue; }
+            if best.map_or(true, |(_, bv)| v.total_cmp(&bv).is_gt()) { best = Some((i, v)); }
+        }
+        best.map(|(i, _)| i)
+    }
+
     pub fn softmax(&self, x: &Array1<f32>) -> Array1<f32> {
-        let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exp = x.map(|a| (a - max).exp());
+        let n = x.len();
+        if n == 0 { return Array1::from_elem(0, 0.0f32); }
+        let max = x.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        let exp = x.map(|a| if a.is_finite() { (a - max).exp() } else { 0.0 });
         let sum: f32 = exp.sum();
-        if sum > 0.0 { &exp / sum } else { Array1::from_elem(x.len(), 1.0 / x.len() as f32) }
+        if sum > 0.0 && sum.is_finite() { return &exp / sum; }
+        // No usable mass (non-finite logits): degrade to the greedy choice instead of dividing by zero.
+        let mut out = Array1::from_elem(n, 0.0f32);
+        out[Self::argmax_index(x).map_or(0, |i| i)] = 1.0;
+        out
     }
 
     pub fn sample_greedy(&self, logits: &Array1<f32>) -> usize {
-        logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap_or(0)
+        Self::argmax_index(logits).map_or(0, |i| i)
     }
 
     pub fn sample_top_k(&self, logits: &Array1<f32>, temperature: f32, top_k: usize) -> usize {
         let temp = temperature.max(0.05);
-        let scaled: Array1<f32> = logits.map(|x| x / temp);
-        let mut indexed: Vec<(usize, f32)> = scaled.iter().copied().enumerate().collect();
-        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate()
+            .map(|(i, v)| (i, v / temp))
+            .filter(|(_, v)| v.is_finite())
+            .collect();
+        if indexed.is_empty() { return 0; }
+        indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let k = top_k.min(indexed.len()).max(1);
         let top: Vec<(usize, f32)> = indexed.into_iter().take(k).collect();
         let mx = top[0].1;
@@ -230,6 +250,7 @@ impl LSTMModel {
 
     pub fn sample_action(&self, logits: &Array1<f32>) -> (usize, f32) {
         let probs = self.softmax(logits);
+        if probs.is_empty() { return (0, (1e-20f32).ln()); }
         let r: f32 = rand::random();
         let mut cum = 0.0;
         for (i, &p) in probs.iter().enumerate() {
@@ -241,8 +262,10 @@ impl LSTMModel {
     }
 
     pub fn sample_action_with_temp(&self, logits: &Array1<f32>, temperature: f32) -> (usize, f32) {
+        if logits.is_empty() { return (0, (1e-20f32).ln()); }
         let id = self.sample_top_k(logits, temperature, 20);
         let probs = self.softmax(logits);
+        let id = id.min(probs.len() - 1);
         (id, probs[id].max(1e-20).ln())
     }
 
