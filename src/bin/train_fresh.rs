@@ -167,13 +167,10 @@ fn main() -> anyhow::Result<()> {
     println!("Initializing fresh Transformer model...");
     let mut model = TransformerModel::new(vocab_size, d_model, num_heads, num_layers, ffn_dim, max_seq);
 
-    println!("Starting supervised dialog training...");
+    println!("Starting pretraining...");
     aria::transformer_cuda::pretrain_from_files(
         &mut model, &mut tokenizer, data_dir, &selected_files, &checkpoint_path
     )?;
-
-    println!("\nSaving final checkpoint...");
-    model.save_checkpoint(&checkpoint_path, &tokenizer)?;
 
     println!("Done.");
     Ok(())

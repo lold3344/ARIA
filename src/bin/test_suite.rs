@@ -10,11 +10,16 @@ fn run_case(model: &TransformerModel, tokenizer: &mut Tokenizer, name: &str, pro
     let ids = tokenizer.encode_prompt(prompt);
     let (mut logits, mut kv) = model.forward_seq(&ids);
     let mut generated = vec![];
+    let mut space_run = 0usize;
     for _ in 0..50 {
-        tokenizer.mask_logits(&mut logits);
+        tokenizer.mask_generation_logits(&mut logits);
         let token = model.sample_top_k(&logits, 0.7, 20);
-        if token == 0 || token == 3 || token >= tokenizer.vocab_size() { break; }
+        if token >= tokenizer.vocab_size() || tokenizer.is_stop_token(token) || tokenizer.is_special_token(token) {
+            break;
+        }
         generated.push(token);
+        space_run = if tokenizer.is_space_token(token) { space_run + 1 } else { 0 };
+        if space_run >= Tokenizer::MAX_SPACE_RUN { break; }
         let (nl, nkv) = model.step(token, &kv);
         kv = nkv;
         logits = nl;

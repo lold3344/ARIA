@@ -22,19 +22,15 @@ fn list_jsonl_files(dir: &str) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn feed_tokenizer(data_dir: &str, tokenizer: &mut Tokenizer, max_lines: usize) -> anyhow::Result<()> {
-    let files = list_jsonl_files(data_dir)?;
-    if files.is_empty() {
-        anyhow::bail!("No .jsonl files found in {}", data_dir);
-    }
+fn feed_tokenizer(files: &[PathBuf], tokenizer: &mut Tokenizer, max_lines: usize) -> anyhow::Result<()> {
     println!("Found {} .jsonl file(s) for vocab:", files.len());
-    for p in &files { println!("  - {}", p.display()); }
+    for p in files { println!("  - {}", p.display()); }
 
     const CHUNK: usize = 50_000;
     let mut batch: Vec<String> = Vec::with_capacity(CHUNK);
     let mut count = 0usize;
 
-    'outer: for path in &files {
+    'outer: for path in files {
         let f = File::open(path)?;
         let r = BufReader::new(f);
         for line in r.lines() {
@@ -121,19 +117,25 @@ fn main() -> anyhow::Result<()> {
     let vocab_lines: usize = std::env::var("ARIA_VOCAB_LINES")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(2_000_000);
 
-    println!("[train_debug] Building vocabulary from dialog file (max {} records)...", vocab_lines);
+    let all_files = list_jsonl_files(data_dir)?;
+    let selected_files = if let Ok(names) = std::env::var("ARIA_DATASETS") {
+        let mut selected = Vec::new();
+        for name in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let path = all_files.iter().find(|p| p.file_name().and_then(|s| s.to_str()) == Some(name))
+                .ok_or_else(|| anyhow::anyhow!("Dataset not found in {}: {}", data_dir, name))?;
+            selected.push(path.clone());
+        }
+        anyhow::ensure!(!selected.is_empty(), "ARIA_DATASETS did not select any datasets");
+        selected
+    } else {
+        prompt_dataset_selection(&all_files)?
+    };
+    println!("[train_debug] Building vocabulary from selected datasets (max {} records)...", vocab_lines);
     let mut tokenizer = Tokenizer::new();
-    feed_tokenizer(data_dir, &mut tokenizer, vocab_lines)?;
+    feed_tokenizer(&selected_files, &mut tokenizer, vocab_lines)?;
     tokenizer.freeze();
     let vocab_size = tokenizer.vocab_size();
     println!("Vocab size: {}\n", vocab_size);
-
-    // List and choose datasets
-    let all_files = list_jsonl_files(data_dir)?;
-    let selected_files = prompt_dataset_selection(&all_files)?;
-    println!("Selected {} dataset(s):", selected_files.len());
-    for p in &selected_files { println!("  - {}", p.display()); }
-    println!();
 
     // Build cache while GPU memory is still free.
     let max_seqs: Option<usize> = std::env::var("ARIA_MAX_SEQS")
@@ -146,13 +148,10 @@ fn main() -> anyhow::Result<()> {
     println!("[train_debug] Initializing fresh Transformer model...");
     let mut model = TransformerModel::new(vocab_size, d_model, num_heads, num_layers, ffn_dim, max_seq);
 
-    println!("[train_debug] Starting supervised dialog training with gradient diagnostics...");
+    println!("[train_debug] Starting pretraining with gradient diagnostics...");
     aria::transformer_cuda::pretrain_from_files(
         &mut model, &mut tokenizer, data_dir, &selected_files, checkpoint_path
     )?;
-
-    println!("\n[train_debug] Saving final checkpoint...");
-    model.save_checkpoint(checkpoint_path, &tokenizer)?;
 
     println!("[train_debug] Done.");
     Ok(())

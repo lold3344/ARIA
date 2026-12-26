@@ -1,102 +1,73 @@
 #![recursion_limit = "256"]
 
+pub mod inference;
 use aria::tokenizer;
 use aria::transformer_cuda::TransformerModel;
-use std::cmp::Ordering;
 
 const TRACE_STEPS: usize = 5;
 
-/// Argmax over the finite logits only. Ties resolve to the smallest id and a
-/// NaN never wins (review F-13).
-fn argmax_finite(logits: &[f32]) -> Option<(usize, f32)> {
-    let mut best: Option<(usize, f32)> = None;
-    for (id, &v) in logits.iter().enumerate() {
-        if !v.is_finite() { continue; }
-        match best {
-            Some((_, bv)) if v.total_cmp(&bv) == Ordering::Greater => best = Some((id, v)),
-            Some(_) => {}
-            None => best = Some((id, v)),
-        }
-    }
-    best
-}
-
 fn main() -> anyhow::Result<()> {
-    let model_path = "aria json/aria_checkpoint.gguf";
-
-    let (model, tokenizer) = TransformerModel::load_checkpoint(model_path)?;
-
-    let prompt = "привет";
-    let ids = tokenizer.encode_prompt(prompt);
+    let (model_path, prompt) = inference::arguments()?;
+    let (mut model, mut tokenizer) = TransformerModel::load_checkpoint(&model_path)?;
+    model.free_training_buffers();
+    let mut ids = inference::prompt_ids(&mut tokenizer, &prompt);
+    let space_id = (0..tokenizer.vocab_size()).find(|&id| tokenizer.is_space_token(id)).unwrap();
     println!("Prompt tokens: {:?}", ids);
+    let steps = TRACE_STEPS.min(model.max_seq_len.saturating_sub(ids.len()));
+    anyhow::ensure!(steps > 0, "Prompt fills the context ({} tokens)", model.max_seq_len);
 
-    let (logits0, state0) = model.forward_seq(&ids);
-
-    let mut logits0m = logits0.clone();
-    tokenizer.mask_logits(&mut logits0m);
-    println!("\n--- Logits for special token ids 0..=6 after ASSISTANT ---");
-    for id in 0..=6 {
-        println!("  id={} ({:?})  raw={:.4}  masked={}",
-            id, tokenizer.id_to_word(id),
-            logits0[id],
-            if logits0m[id].is_finite() { format!("{:.4}", logits0m[id]) } else { "-inf".to_string() });
-    }
-
-    println!("\n--- Generation trace ({} steps) ---", TRACE_STEPS);
-    let mut logits = logits0;
-    let mut state = state0;
+    let (mut logits, mut state) = model.forward_seq(&ids);
     let mut space_run = 0usize;
-    for step in 0..TRACE_STEPS {
-        let mut masked = logits.clone();
-        tokenizer.mask_logits(&mut masked);
-
-        let (best, best_val) = match argmax_finite(&masked) {
-            Some(found) => found,
-            None => {
-                eprintln!("[WARN] step {}: no finite logit left after masking — trace stopped", step);
-                break;
+    for step in 0..steps {
+        let raw = (step == 0).then(|| logits.clone());
+        tokenizer.mask_generation_logits(&mut logits);
+        if let Some(raw) = raw {
+            println!("\n--- Special and space token logits after prompt ---");
+            for (id, &value) in raw.iter().enumerate() {
+                if tokenizer.is_special_token(id) || tokenizer.is_space_token(id) || tokenizer.is_stop_token(id) {
+                    println!("  id={} ({:?})  raw={:.4}  masked={:.4}",
+                        id, tokenizer.id_to_word(id), value, logits[id]);
+                }
             }
-        };
-
-        let action = if best >= tokenizer.vocab_size() {
-            "→ BREAK (out of vocabulary)"
-        } else if tokenizer.is_stop_token(best) {
-            "→ BREAK (stop token)"
+            println!("\n--- Generation trace ({} steps) ---", steps);
+        }
+        if !logits.iter().any(|v| v.is_finite()) {
+            eprintln!("[WARN] step {}: no finite logit left after masking — trace stopped", step);
+            break;
+        }
+        let best = model.sample_greedy(&logits);
+        if best >= tokenizer.vocab_size() || best >= logits.len() {
+            eprintln!("[WARN] step {}: out-of-vocabulary id {}", step, best);
+            break;
+        }
+        let mut gpu = model.forward_gpu(&ids);
+        tokenizer.mask_generation_logits(&mut gpu);
+        let gpu_best = model.sample_greedy(&gpu);
+        let mass: f32 = logits.iter().filter(|x| x.is_finite()).map(|x| (x - logits[best]).exp()).sum();
+        let space_prob = (logits[space_id] - logits[best]).exp() / mass;
+        println!("  prev={:?} P(SPACE)={space_prob:.4} CPU={best} GPU={gpu_best}",
+                 ids.last().and_then(|&id| tokenizer.id_to_word(id)));
+        ids.push(best);
+        let space = tokenizer.is_space_token(best);
+        space_run = if space { space_run + 1 } else { 0 };
+        let stop = if tokenizer.is_stop_token(best) {
+            Some("stop token")
         } else if tokenizer.is_special_token(best) {
-            "→ BREAK (special token, F-08)"
-        } else if tokenizer.is_space_token(best) {
-            "→ push (SPACE)"
+            Some("special token, F-08")
+        } else if space_run >= tokenizer::MAX_SPACE_RUN {
+            Some("space run")
         } else {
-            "→ push"
+            None
         };
-
-        println!("  step {}: best_id={} logit={:.4} token={:?}  {}",
-            step, best, best_val, tokenizer.id_to_word(best), action);
-
-        if best >= tokenizer.vocab_size() || tokenizer.is_stop_token(best) {
-            break;
-        }
-        if tokenizer.is_special_token(best) {
-            eprintln!(
-                "[WARN] special token {:?} (id {}) sampled at step {}, trace stopped (see F-08)",
-                tokenizer.id_to_word(best), best, step,
-            );
-            break;
-        }
-
-        space_run = if tokenizer.is_space_token(best) { space_run + 1 } else { 0 };
-        if space_run >= tokenizer::MAX_SPACE_RUN {
-            eprintln!(
-                "[WARN] generation stopped: {} consecutive space tokens — model is degenerate",
-                space_run,
-            );
-            break;
-        }
-
-        let (nl, ns) = model.step(best, &state);
-        state = ns;
-        logits = nl;
+        let action = match stop {
+            Some(reason) => format!("BREAK ({})", reason),
+            None if space => "push (SPACE)".to_string(),
+            None => "push".to_string(),
+        };
+        println!("  step {}: best_id={} logit={:.4} token={:?}  → {}",
+            step, best, logits[best], tokenizer.id_to_word(best), action);
+        if stop.is_some() || step + 1 == steps { break; }
+        (logits, state) = model.step(best, &state);
     }
-
     Ok(())
 }

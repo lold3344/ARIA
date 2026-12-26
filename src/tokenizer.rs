@@ -31,92 +31,7 @@ fn is_punctuation(c: char) -> bool {
     matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '-')
 }
 
-// ─────────────────────────────────────────────────────────────
-//  Фильтр матерщины.
-//
-//  Два списка, разные способы сравнения:
-//
-//    BAD_WORDS — точные отсечённые формы (то, чем реально ругаются).
-//                Слово считается матерным только если оно ЦЕЛИКОМ равно
-//                элементу списка. Благодаря этому «себя», «состав»,
-//                «небо», «сосед» и прочая обычная лексика не страдает.
-//
-//    BAD_ROOTS — только однозначные корни, которые не встречаются в
-//                нормальных словах («хуй», «пизд», «бляд», «заеб»…).
-//                Для них допустим поиск подстроки: такой корень не может
-//                «просочиться» внутрь бытового слова. Поэтому здесь НЕТ
-//                «ебя», «ебе», «еби», «ебо», «сос», «муд», «сук», «хул»:
-//                именно они вырезали себя/тебя/тебе/себе, состав/состоит,
-//                мудрость, небо, сосед/насос/сосна, ткань, хулиган.
-//
-//  Оба списка записаны в нижнем регистре и без «ё»: сравнение идёт с
-//  normalize_for_profanity(), где «ё» приводится к «е».
-// ─────────────────────────────────────────────────────────────
-
-// Точные формы — сравнение по полному слову.
-const BAD_WORDS: &[&str] = &[
-    // хуй
-    "хуй", "хуя", "хую", "хуем", "хуе", "хуи", "хуев",
-    "хуйня", "хуйни", "хуйню", "хуйней", "хуйло", "хуйла",
-    "нахуй", "нахуя",
-    // пизд
-    "пизда", "пизды", "пизде", "пизду", "пиздой",
-    "пиздец", "пиздеца", "пиздецом", "пиздеть", "пиздит", "пиздишь", "пиздят",
-    "пиздеж", "пиздюк", "пиздюли",
-    // пидор / пидар
-    "пидор", "пидора", "пидоры", "пидорский",
-    "пидар", "пидара", "пидары", "пидр", "пидра", "пидры",
-    // бля
-    "бля", "блядь", "бляди", "блядью", "блядский", "блядская", "блядство",
-    "блядина", "блядун",
-    // ебать / еби
-    "ебать", "ебал", "ебала", "ебали", "ебу", "ебет", "ебут", "еби", "ебите",
-    "ебись", "ебало", "ебалу", "ебло", "еблом", "ебла",
-    "ебанутый", "ебанутая", "ебанутые", "ебануться",
-    "ебаный", "ебаная", "ебаное", "ебаные", "ебучий", "ебучая", "ебучие",
-    // приставочные формы (в списке целиком, чтобы не ловить «гребет»)
-    "заебал", "заебала", "заебали", "заебало", "заебись", "заебу", "заебет", "заеби",
-    "наебал", "наебала", "наебали", "наебать", "наебу", "наебет", "наеби",
-    "уебал", "уебала", "уебали", "уебался", "уебан", "уебище", "уебак",
-    "выебал", "выебала", "выебали", "выебать", "выебу", "выебался",
-    "доебал", "доебался", "доебаться", "доебу",
-    "отъебись", "отъебитесь", "съебался", "съебаться", "съебу",
-    "разъебал", "разъебать", "разъебался",
-    "долбоеб", "долбоебы", "долбаеб",
-    "охуел", "охуела", "охуели", "охуеть", "охуею", "охуенно",
-    "ахуел", "ахуела", "ахуели", "ахуеть", "ахуею",
-    // жопа / говно / дерьмо
-    "жопа", "жопы", "жопе", "жопу", "жопой",
-    "говно", "говна", "говне", "говну", "говном", "говнюк", "говнюки",
-    "дерьмо", "дерьма", "дерьме", "дерьмом",
-    // сосать (раньше корень «сос» съедал «сосед», «насос», «сосна»)
-    "сосу", "сосешь", "сосет", "сосут", "соси", "сосите", "сосать",
-    "сосал", "сосала", "сосали", "сосало",
-    "посос", "пососал", "пососать", "пососи", "отсоси", "отсосал", "отсосать",
-    // сука (раньше корень «сук» съедал «сукно», «сук»)
-    "сука", "суки", "суке", "суку", "сукой", "сукин", "сучара", "сучары",
-    "сучка", "сучку",
-    // мудак (раньше корень «муд» съедал «мудрость», «мудрец», «мудрый»)
-    "мудак", "мудака", "мудаки", "мудаков", "мудаку", "мудила", "мудилы", "мудило",
-    // хули (не корень: «хулиган» начинается так же)
-    "хули", "хуле",
-];
-
-// Однозначные корни — подстрочный поиск допустим, в нормальной лексике не встречаются.
-const BAD_ROOTS: &[&str] = &[
-    "хуй", "хуя", "хую", "хуе", "хуев", "хуйн",
-    "пизд", "пидор", "пидар", "пидр",
-    "бляд",
-    "долбоеб", "долбаеб",
-    "заеб", "наеб", "уеб", "выеб", "доеб",
-    "отъеб", "съеб", "разъеб", "въеб",
-    "охуе", "ахуе",
-    "нахуй", "нахуя",
-    "жоп", "говн", "дерьм",
-    "сучар", "мудак", "мудил",
-];
-
-// Нижний регистр + ё→е (списки выше записаны без «ё»).
+// F-07: единая нормализация для конфигурации, слов и BPE-токенов.
 fn normalize_for_profanity(w: &str) -> String {
     w.chars()
      .map(|c| match c {
@@ -126,27 +41,23 @@ fn normalize_for_profanity(w: &str) -> String {
      .collect()
 }
 
-fn bad_words_set() -> &'static HashSet<&'static str> {
-    static SET: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| BAD_WORDS.iter().copied().collect())
+fn bad_words_set() -> &'static HashSet<String> {
+    static SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        include_str!("profanity.txt").lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .map(normalize_for_profanity)
+            .collect()
+    })
 }
 
-// Слово матерное, если оно целиком равно известной форме или содержит
-// однозначный корень. Обычные слова («себя», «состав», «небо») не блокируются.
 fn is_bad_word(word: &str) -> bool {
-    let w = normalize_for_profanity(word);
-    if w.is_empty() { return false; }
-    if bad_words_set().contains(w.as_str()) { return true; }
-    BAD_ROOTS.iter().any(|r| w.contains(r))
+    bad_words_set().contains(&normalize_for_profanity(word))
 }
 
-// Проверка BPE-токена: точное совпадение с формой или безопасный корень.
 fn is_bad_token(tok: &str) -> bool {
-    if tok.starts_with('<') { return false; }   // служебные токены
-    let t = normalize_for_profanity(tok);
-    if t.is_empty() || t.chars().all(|c| !c.is_alphabetic()) { return false; }
-    if bad_words_set().contains(t.as_str()) { return true; }
-    BAD_ROOTS.iter().any(|r| t.contains(r))
+    !tok.starts_with('<') && is_bad_word(tok)
 }
 
 // Текст токена, который разрешён к генерации (F-08).
@@ -202,7 +113,14 @@ fn clean_word(w: &str) -> String {
 
 // Фильтрует строку: убирает non-whitelist символы полностью
 fn clean_line(s: &str) -> String {
-    s.chars().filter(|&c| is_allowed_char(c)).collect()
+    s.chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|&c| is_allowed_char(c))
+        .map(|c| match c {
+            'ё' | 'Ё' => 'е',
+            _ => c.to_lowercase().next().unwrap_or(c),
+        })
+        .collect()
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -219,7 +137,7 @@ pub struct Tokenizer {
     id_to_token:  HashMap<usize, String>,
     // Set of token IDs that pass the Cyrillic whitelist (for constrained decoding)
     allowed_ids:  HashSet<usize>,
-    // Set of token IDs that contain profanity / vulgar substrings
+    // Token IDs matching exact entries in profanity.txt
     bad_ids:      HashSet<usize>,
     target_vocab: usize,
     frozen:       bool,
@@ -440,6 +358,9 @@ fn push_role_token(tokens: &mut Vec<usize>, labels: &mut Vec<f32>, role: usize) 
     if tokens.last().copied() != Some(SPACE) {
         tokens.push(SPACE);
         labels.push(0.0);
+    } else {
+        // A legacy vocabulary may drop the last word, leaving a separator.
+        *labels.last_mut().unwrap() = 0.0;
     }
     tokens.push(role);
     labels.push(0.0); // the role marker itself is never a training target
@@ -456,11 +377,15 @@ fn push_dialog_line(
     label: f32,
 ) {
     if line.trim().is_empty() { return; }
+    let start = tokens.len();
     if tokens.last().copied().map(|t| t != SPACE && t != START).unwrap_or(false) {
         tokens.push(SPACE);
-        labels.push(label);
     }
-    tok.encode_text_to_tokens(&clean_line(line), tokens);
+    tok.encode_text_to_tokens(clean_line(line).trim(), tokens);
+    // A line with no encodable content must not train a separator or END.
+    if tokens[start..].iter().all(|&id| id == SPACE) {
+        tokens.truncate(start);
+    }
     labels.resize(tokens.len(), label);
 }
 
@@ -564,17 +489,9 @@ impl Tokenizer {
             .collect();
         self.merges = merges;
 
-        // Build vocab: only Cyrillic chars from filtered words
-        let mut chars: HashSet<String> = HashSet::new();
-        for word in filtered.keys() {
-            for c in word.chars() {
-                if is_cyrillic(c) || c.is_ascii_digit() {
-                    chars.insert(c.to_string());
-                }
-            }
-        }
-        let mut sorted_chars: Vec<String> = chars.into_iter().collect();
-        sorted_chars.sort();
+        // The merge frequency threshold must not discard rare letters or digits.
+        let sorted_chars: Vec<String> = ('0'..='9').chain('а'..='я')
+            .map(|c| c.to_string()).collect();
 
         let mut next_id = 7usize; // 0-6 reserved for special tokens incl. SPACE, USER, ASSISTANT
         for tok in &sorted_chars {
@@ -692,7 +609,8 @@ impl Tokenizer {
     //   * preamble lines before the first role marker are a SYSTEM prompt: they are
     //     tokenised (the model sees them) but never trained;
     //   * a record without any role marker is split by the "task → answer" heuristic:
-    //     the first line is the task (mask 0), the remaining lines are the answer.
+    //     the first non-empty line and its separator are context only. Without
+    //     an answer the entire mask, including the END target, is zero.
     pub fn encode_dialog(&mut self, text: &str) -> (Vec<usize>, Vec<f32>) {
         let mut tokens: Vec<usize> = vec![START];
         // labels[i] refers to tokens[i]: 1.0 -> predicting tokens[i] is trained.
@@ -701,14 +619,11 @@ impl Tokenizer {
 
         let mut saw_role = false;
         let mut current_is_assistant = false;
-        // Token span (start, end) of every non-empty line; end is only used for
-        // diagnostics, the no-role heuristic needs the start of the answer line.
-        let mut line_spans: Vec<(usize, usize)> = Vec::new();
+        let mut task_end = None;
 
         for raw in text.split('\n') {
             let trimmed = raw.trim();
             if trimmed.is_empty() { continue; }
-            let span_start = tokens.len();
 
             if let Some(rest) = trimmed.strip_prefix(USER_PREFIX) {
                 saw_role = true;
@@ -725,41 +640,28 @@ impl Tokenizer {
                 // excluded from the loss. Previously this branch injected <USER> in the
                 // middle of the preceding assistant answer.
                 push_dialog_line(self, &mut tokens, &mut labels, trimmed, 0.0);
+                task_end.get_or_insert(tokens.len());
             } else {
                 // Continuation of the current turn (multi-line answer or question).
                 // No extra role token is injected, so turn boundaries stay intact.
                 let label = if current_is_assistant { 1.0 } else { 0.0 };
                 push_dialog_line(self, &mut tokens, &mut labels, trimmed, label);
             }
-
-            line_spans.push((span_start, tokens.len()));
         }
-
-        // <END> is a target only when the record ends with an assistant answer;
-        // after a trailing user question there is nothing to learn.
-        let end_label = if saw_role && !current_is_assistant { 0.0 } else { 1.0 };
-        tokens.push(END);
-        labels.push(end_label);
 
         if !saw_role {
-            if !text.contains('\n') {
-                // Last resort: a single unstructured line. There is no way to tell task
-                // from answer, so the whole line is trained (old behaviour) instead of
-                // silently producing a sequence with no loss at all.
-                for label in labels.iter_mut().skip(1) { *label = 1.0; }
-            } else if line_spans.len() >= 2 {
-                // Heuristic "task → answer": everything up to the first '\n' is the task,
-                // the rest is the answer and is trained.
-                let answer_start = line_spans[1].0;
-                for (i, label) in labels.iter_mut().enumerate().skip(1) {
-                    *label = if i >= answer_start { 1.0 } else { 0.0 };
+            if let Some(end) = task_end {
+                // Skip the inter-line SPACE, not the first answer token.
+                if let Some(offset) = tokens[end..].iter().position(|&id| id != SPACE) {
+                    labels[end + offset..].fill(1.0);
                 }
-            } else {
-                // A newline is present but there is no answer line: nothing to train
-                // (training the question alone is exactly the F-06 defect).
-                for label in labels.iter_mut().skip(1) { *label = 0.0; }
             }
         }
+
+        // END is a target only when the final turn contains an answer.
+        let end_label = *labels.last().unwrap();
+        tokens.push(END);
+        labels.push(end_label);
 
         debug_assert_eq!(labels.len(), tokens.len());
         let mask: Vec<f32> = labels[1..].to_vec();
@@ -821,7 +723,17 @@ impl Tokenizer {
     // Constrained decoding: mask logits of non-Cyrillic, service (F-08) and profanity
     // tokens to -inf. SPACE, punctuation and Cyrillic/digit tokens stay available.
     pub fn mask_logits(&self, logits: &mut [f32]) {
+        self.apply_logits_mask(logits, false);
+    }
+
+    /// Like mask_logits, but allow END for stopping, never for display.
+    pub fn mask_generation_logits(&self, logits: &mut [f32]) {
+        self.apply_logits_mask(logits, true);
+    }
+
+    fn apply_logits_mask(&self, logits: &mut [f32], allow_end: bool) {
         for (id, v) in logits.iter_mut().enumerate() {
+            if allow_end && id == END { continue; }
             if !self.allowed_ids.contains(&id) || self.bad_ids.contains(&id) {
                 *v = f32::NEG_INFINITY;
             }
@@ -986,6 +898,21 @@ mod tests {
     }
 
     #[test]
+    fn dialog_preserves_uppercase_words_digits_and_masks_role_separator() {
+        let mut tokenizer = tokenizer();
+        let text = "Пользователь: Ты?\nАссистент: ЁЖ 9 Я\nПользователь: Что?";
+        let (ids, mask) = tokenizer.encode_dialog(text);
+        let targets: Vec<_> = ids[1..].iter().zip(mask)
+            .filter_map(|(&id, m)| (m == 1.0).then_some(id)).collect();
+        assert_eq!(tokenizer.decode(&targets), " еж 9 я");
+        assert!(ids.starts_with(&tokenizer.encode_prompt("ты?")));
+        tokenizer.token_to_id.remove("я");
+        let (ids, mask) = tokenizer.encode_dialog(text);
+        let user = ids.iter().rposition(|&id| id == USER).unwrap();
+        assert_eq!(&mask[user - 2..user], &[0.0, 0.0]);
+    }
+
+    #[test]
     fn dialog_mask_does_not_train_following_user_turn() {
         let mut tokenizer = tokenizer();
         let (tokens, mask) = tokenizer.encode_dialog(
@@ -1006,7 +933,7 @@ mod tests {
             "мудрость", "мудрец", "мудрый",
             "небо", "небе",
             "сосед", "насос", "сосна",
-            "ткань", "хулиган", "ветвь",
+            "ткань", "хулиган", "ветвь", "страхуй", "страхуем", "подстрахую",
         ];
         for w in CONTROL {
             assert!(!is_bad_word(w), "обычное слово '{}' помечено как матерное", w);
@@ -1016,13 +943,69 @@ mod tests {
             assert!(!is_bad_token(tok), "обычный токен '{}' помечен как матерный", tok);
         }
         // Настоящая матерщина по-прежнему отсекается.
-        for w in ["хуй", "хуйня", "пизда", "блядь", "заебал", "долбоеб"] {
+        for w in ["хуй", "хуйня", "пизда", "блядь", "заебал", "долбоеб", "ДОЛБОЁБ"] {
             assert!(is_bad_word(w), "мат '{}' не отсечён", w);
         }
         for tok in ["хуй", "пизд", "бляд", "заеб"] {
             assert!(is_bad_token(tok), "матерный токен '{}' не отсечён", tok);
         }
         assert!(!is_bad_token("<USER>"), "служебный токен не должен фильтроваться");
+    }
+
+    #[test]
+    fn local_corpus_top_500_are_not_blocked() {
+        // Снимок всех text из data base/instruct_gpt4.jsonl (858516 слов), до фильтра.
+        // [а-яё]+ без учёта регистра, ё→е; частота по убыванию, затем по алфавиту.
+        // Сам корпус не входит в git, поэтому тест хранит только частотный список.
+        let top = "
+            и в на пользователь ассистент с для что из о его к
+            как по это или а не их он опиши от за также
+            они который между чтобы время жизни все я может является которые но
+            где до используя ее основе когда она был во так расскажи напиши
+            то после мир быть свою затем у основные историю человека при более
+            году времени день своей определите работы могут если года можно данных процесс
+            текст однажды свои со благодаря слова мы жизнь том которая однако через
+            вместе предложение произведения россии объясни расскажите истории человек стихотворение была пример этот
+            такие имеет своих людей вопрос значение роман таких включают составь составьте под
+            бы двух лет использования были своего герой этого книги было приготовления развитие
+            себя война энергии которое воды города проблемы будет мира добавьте над один
+            слов об опишите друг свой того ли вам иван разных события анна
+            без своим котором вы только развития являются александр возможность перед ему ты
+            всех лук стал любви мире приведи г минут преимущества же множество язык
+            века влияние свое русский мне сюжет место среди город других два следующие
+            каждый три свет тему системы путешествие любовь имени мастер собой всегда которой
+            романа включая ситуации результате информации проанализируй самых автор искусства мария различных заключается
+            чем объясните использованием есть да недостатки еще стоит внимание больше вас маргарита
+            морковь них своими м принцип области одной стиль страны ингредиенты количество этой
+            рецепт наиболее люди солнце преступление решения год стороны образом несколько санкт помощью
+            пути например новые ветер новых одним создай произведение найти оно произведений кратко
+            текста войны фильм использование работу рублей компании кто фильма соль двумя имя
+            природы лесу итоге наказание основных героя две очень перец сердце толстого блюда
+            друзьями данные особенности стали им нет происходит земли этом использовать напишите предложи
+            создания картофель света своем русской литературы нарежьте около алексей таким даже история
+            последствия друга известных обычно слово решил дома имеют много героев смысл городе
+            позволяет приведите михаил составляет часто себе вокруг животных список кот лес сегодня
+            ответ входных василий видов друзей км решение тем эти определи роль которых
+            почему предложения данной общества примеры причины льва персонажей событие про окружающей предложении
+            стихотворения яйца путь технологий достоевского название новый основываясь пока главный идею меня
+            перескажи различные событий стала уровень возможные которого предложите привести рождения андрей конце
+            обладает проанализируйте трех сергей всего данного здоровья какой данном силы русского характеристики
+            энергию состоит среды тексте работе сначала стать анализ лучше нужно образования помочь
+            радость приводит какие одно автора идеи информацию нас описание означает владимир возможности
+            молодой ситуацию сказку сравни случайно возможно обучения стало технологии александра стоимость пушкин
+            вклад дня создайте достижения другие используется него рассказ нам следующих изменения михаила
+            некоторые создание английский переведи цвета культуры леса письмо сделать эта атмосферу оцени
+            представляет придумай лев делает домой игры обжарьте разные кофе салат следует чего
+            ключевые связи действия исследования относительности работает там мировой помощь становится теория быстро
+            идея основную помогает блюдо известного перечисли процессе включает вкусу движения должен жил
+            море виде выбор образование толстой дом земле отправился знания пушкина период книга
+            уже указанного число известный каждого качества книг людьми
+        ";
+        let words: HashSet<_> = top.split_whitespace().collect();
+        assert_eq!(words.len(), 500);
+        for word in words {
+            assert!(!is_bad_word(word) && !is_bad_token(word), "отфильтровано: {word}");
+        }
     }
 
     // ── F-06: преамбула — системный промпт, не лосс ─────────────────
@@ -1072,8 +1055,11 @@ mod tests {
         // токены после него принадлежат ответу.
         let sep = tokens.iter().position(|&id| id == SPACE)
             .expect("между заданием и ответом должен стоять SPACE");
-        assert!(tokens.iter().any(|&id| id != START && id != SPACE),
-                "в словаре нет букв задания/ответа: {:?}", tokens);
+        assert_eq!(tokenizer.decode(&tokens[..sep]), "вопрос");
+        assert_eq!(tokenizer.decode(&tokens[sep + 1..]), "ответ");
+        assert_eq!(tokens.last(), Some(&END));
+        assert_eq!(mask[sep - 1], 0.0, "разделитель не обучается");
+        assert_eq!(mask[sep], 1.0, "первый токен ответа обучается");
 
         // mask[t] относится к tokens[t+1]: всё до разделителя включительно — задание.
         assert!(mask[..sep].iter().all(|&w| w == 0.0),
@@ -1083,12 +1069,23 @@ mod tests {
     }
 
     #[test]
-    fn dialog_mask_single_line_without_roles_keeps_full_mask() {
-        // Последний фолбэк: одна строка без '\n' и без ролей — обучаем целиком.
+    fn dialog_mask_without_answer_excludes_all_targets() {
         let mut tokenizer = tokenizer();
-        let (tokens, mask) = tokenizer.encode_dialog("привет");
-        assert_eq!(mask.len(), tokens.len() - 1);
-        assert!(mask.iter().all(|&w| w == 1.0));
+        for text in ["", "привет", "\nпривет\n \r\n", "вопрос\nabc", "Пользователь: привет",
+                     "Пользователь: привет\nАссистент:", "Пользователь: привет\nАссистент: abc"] {
+            let (tokens, mask) = tokenizer.encode_dialog(text);
+            assert_eq!(tokens.last(), Some(&END));
+            assert_eq!(mask, vec![0.0; tokens.len() - 1], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn dialog_mask_without_roles_keeps_answer_continuations() {
+        let mut tokenizer = tokenizer();
+        let (tokens, mask) = tokenizer.encode_dialog("в в\r\n\nо\nт");
+        assert_eq!(tokenizer.decode(&tokens), "в в о т");
+        // Targets: в SPACE в SPACE о SPACE т END.
+        assert_eq!(mask, [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
     }
 
     // ── F-08: маска декодирования не пускает служебные токены ───────
@@ -1114,6 +1111,21 @@ mod tests {
         assert_eq!(MAX_SPACE_RUN, Tokenizer::MAX_SPACE_RUN);
         // SPACE по-прежнему декодируется в настоящий пробел.
         assert_eq!(tokenizer.decode(&[SPACE]), " ");
+    }
+
+    #[test]
+    fn generation_mask_only_adds_non_printing_end() {
+        let tokenizer = tokenizer();
+        let mut generation = vec![0.25; tokenizer.vocab_size() + 1];
+        generation[END] = 1.5;
+        let mut strict = generation.clone();
+        tokenizer.mask_logits(&mut strict);
+        tokenizer.mask_generation_logits(&mut generation);
+        assert_eq!(strict[END], f32::NEG_INFINITY);
+        strict[END] = 1.5;
+        assert_eq!(generation, strict);
+        assert!(tokenizer.is_stop_token(END));
+        assert_eq!(tokenizer.decode(&[END]), "");
     }
 
     #[test]

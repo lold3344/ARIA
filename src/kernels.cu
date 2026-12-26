@@ -638,7 +638,7 @@ extern "C" __global__ void causal_softmax_fwd(__half* attn, int BH, int T)
 //  Attention softmax backward: ds = p*(dy - sum_j(p_j * dy_j))
 //  p, dy, ds: [BH, T, T]
 // ─────────────────────────────────────────────────────────────
-extern "C" __global__ void attn_softmax_bwd(__half* ds, const __half* p, const __half* dy, int BH, int T)
+extern "C" __global__ void attn_softmax_bwd(float* grad, const __half* p, int BH, int T, float scale)
 {
     int bh  = blockIdx.x;
     int row = blockIdx.y;
@@ -646,19 +646,14 @@ extern "C" __global__ void attn_softmax_bwd(__half* ds, const __half* p, const _
     if (bh >= BH || row >= T) return;
 
     const __half* pr  = p  + bh * T * T + row * T;
-    const __half* dyr = dy + bh * T * T + row * T;
-    __half*       dsr = ds + bh * T * T + row * T;
-
-    // dot = sum_j p[j] * dy[j]  over valid [0..row]
+    float* g = grad + bh * T * T + row * T;
     float dot = 0.0f;
-    for (int j = tid; j <= row; j += 32) dot += __half2float(pr[j]) * __half2float(dyr[j]);
+    for (int j = tid; j <= row; j += 32) dot += __half2float(pr[j]) * g[j];
     for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);
 
-    for (int j = tid; j <= row; j += 32) {
-        float pj = __half2float(pr[j]);
-        float d  = pj * (__half2float(dyr[j]) - dot);
-        dsr[j] = __float2half(__half2float(dsr[j]) + d);
-    }
+    // One warp per row. Reuse the attention buffer after the reduction.
+    for (int j = tid; j < T; j += 32)
+        g[j] = j <= row ? scale * __half2float(pr[j]) * (g[j] - dot) : 0.0f;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -766,13 +761,6 @@ extern "C" __global__ void zero_f32(float* x, int n)
     x[i] = 0.0f;
 }
 
-// Zero int32 buffer (e.g. the non-finite gradient counter)
-extern "C" __global__ void zero_i32(int* x, int n)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = 0;
-}
-
 // Multi-head attention scores: scores[h,qi,ki] = scale*dot(Q[h,qi],K[h,ki])
 // Grid: (H, T, 1)  Block: (T, 1, 1)  — T <= 256
 extern "C" __global__ void mha_scores(
@@ -877,11 +865,11 @@ extern "C" __global__ void mha_dk(
 // Grid: (T, 1, 1)  Block: (256, 1, 1)  shared: 256*4 bytes
 extern "C" __global__ void softmax_ce_masked(
     const __half* logits,
-    __half*       d_logits,
+    float*        d_logits,
     float*        loss_acc,
     const int*    targets,
     const float*  mask,
-    int T, int V, float scale)
+    int T, int V, int backward)
 {
     extern __shared__ float shmem[];
     int t   = blockIdx.x;
@@ -890,15 +878,10 @@ extern "C" __global__ void softmax_ce_masked(
     if (t >= T) return;
 
     const __half* row  = logits   + (long)t * V;
-    __half*       drow = d_logits + (long)t * V;
-    if (fabsf(mask[t]) < 0.5f) {
-        for (int v = tid; v < V; v += bsz) drow[v] = __float2half(0.0f);
-        return;
-    }
-
+    float* drow = d_logits + (long)t * V;
     int tgt = targets[t];
-    if (tgt < 0 || tgt >= V) {
-        for (int v = tid; v < V; v += bsz) drow[v] = __float2half(0.0f);
+    if (!(mask[t] >= 0.5f) || tgt < 0 || tgt >= V) {
+        if (backward) for (int v = tid; v < V; v += bsz) drow[v] = 0.0f;
         return;
     }
 
@@ -926,26 +909,25 @@ extern "C" __global__ void softmax_ce_masked(
     float inv = __frcp_rn(shmem[0]);
     __syncthreads();
 
-    // d_logits = (prob - onehot) * scale  (written as f16)
-    for (int v = tid; v < V; v += bsz) {
-        float prob = __expf(__half2float(row[v]) - mx) * inv;
-        drow[v] = __float2half((prob - (v == tgt ? 1.0f : 0.0f)) * scale);
+    // Differentiate the sum. Only the reported loss is divided by target count.
+    if (backward) {
+        for (int v = tid; v < V; v += bsz) {
+            float prob = __expf(__half2float(row[v]) - mx) * inv;
+            drow[v] = prob - (v == tgt ? 1.0f : 0.0f);
+        }
     }
-    if (tid == 0) {
-        float tp = __expf(__half2float(row[tgt]) - mx) * inv;
-        atomicAdd(loss_acc, -__logf(fmaxf(tp, 1e-9f)));
-    }
+    if (tid == 0) atomicAdd(loss_acc, (mx - __half2float(row[tgt])) + __logf(shmem[0]));
 }
 
 // Bias grad: g_bias[j] += sum_t dx[t,j]  (atomicAdd into f32)
 // Grid: ceil(N/256)  Block: 256
-extern "C" __global__ void bias_grad_f16_to_f32(
-    const __half* dx, float* g_bias, int T, int N)
+extern "C" __global__ void bias_grad_f32(
+    const float* dx, float* g_bias, int T, int N)
 {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= N) return;
     float s = 0.0f;
-    for (int t = 0; t < T; t++) s += __half2float(dx[t*N+j]);
+    for (int t = 0; t < T; t++) s += dx[t*N+j];
     atomicAdd(&g_bias[j], s);
 }
 
@@ -995,80 +977,55 @@ extern "C" __global__ void layer_norm_bwd_v2(
     }
 }
 
-// Adam update: f32 grad → f16 param, f32 moments
-extern "C" __global__ void adam_update_f16_from_f32(
-    __half*      param,
-    float*       m,
-    float*       v,
-    const float* grad,
-    float lr, float b1, float b2, float eps, float bc1, float bc2,
-    int n)
+// Accumulate each tensor into its own slot; no scratch sized by vocabulary.
+extern "C" __global__ void tensor_norm(const float* grad, float* squares, int* invalid, int slot, int n)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float g  = grad[i];
-    if (!isfinite(g)) return;
-    float m_ = b1*m[i] + (1.0f-b1)*g;
-    float v_ = b2*v[i] + (1.0f-b2)*g*g;
-    m[i] = m_; v[i] = v_;
-    float p = __half2float(param[i]) - lr*(m_/bc1)/(__fsqrt_rn(v_/bc2)+eps);
-    if (!isfinite(p)) return;
-    param[i] = __float2half(p);
+    extern __shared__ float shmem[];
+    int tid = threadIdx.x;
+    int i = blockIdx.x * blockDim.x + tid;
+    float x = i < n ? grad[i] : 0.0f;
+    if (!isfinite(x)) atomicAdd(invalid + slot, 1);
+    shmem[tid] = x * x;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) shmem[tid] += shmem[tid+s];
+        __syncthreads();
+    }
+    if (tid == 0) atomicAdd(squares + slot, shmem[0]);
 }
 
-// Adam update: f32 grad → f32 param (master weights), f32 moments
-// Non-finite gradient or result is counted in nonfinite_count instead of being skipped silently
+// Apply the tensor's clipping factor before updating either moment.
 extern "C" __global__ void adam_update_f32_from_f32(
     float*       param,
     float*       m,
     float*       v,
     const float* grad,
     float lr, float b1, float b2, float eps, float bc1, float bc2,
-    int n, int* nonfinite_count)
+    int n, int* nonfinite_count, int slot, float scale)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float g  = grad[i];
-    if (!isfinite(g)) { atomicAdd(nonfinite_count, 1); return; }
+    float g = grad[i] * scale;
     float m_ = b1*m[i] + (1.0f-b1)*g;
     float v_ = b2*v[i] + (1.0f-b2)*g*g;
-    m[i] = m_; v[i] = v_;
     float p = param[i] - lr*(m_/bc1)/(__fsqrt_rn(v_/bc2)+eps);
-    if (!isfinite(p)) { atomicAdd(nonfinite_count, 1); return; }
-    param[i] = p;
-}
-
-// Adam update: f16 grad → f32 param (master weights), f32 moments
-// The f16 weight gradients are converted here, so no f32 copy of the gradient is needed
-extern "C" __global__ void adam_update_f32_from_f16(
-    float*        param,
-    float*        m,
-    float*        v,
-    const __half* grad,
-    float lr, float b1, float b2, float eps, float bc1, float bc2,
-    int n, int* nonfinite_count)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float g = __half2float(grad[i]);
-    if (!isfinite(g)) { atomicAdd(nonfinite_count, 1); return; }
-    float m_ = b1*m[i] + (1.0f-b1)*g;
-    float v_ = b2*v[i] + (1.0f-b2)*g*g;
+    if (!isfinite(m_) || !isfinite(v_) || !isfinite(p) || fabsf(p) > 65504.0f) {
+        atomicAdd(nonfinite_count + slot, 1);
+        return;
+    }
     m[i] = m_; v[i] = v_;
-    float p = param[i] - lr*(m_/bc1)/(__fsqrt_rn(v_/bc2)+eps);
-    if (!isfinite(p)) { atomicAdd(nonfinite_count, 1); return; }
     param[i] = p;
 }
 
 // Scatter-add embedding grad (f32): g_embed[ids[t],d] += dx[t,d]
 // Grid: (T, ceil(D/256), 1)  Block: (256, 1, 1)
 extern "C" __global__ void embedding_bwd_f32(
-    const __half* dx, const int* ids, float* g_embed, int T, int D)
+    const float* dx, const int* ids, float* g_embed, int T, int D)
 {
     int t = blockIdx.x;
     int d = threadIdx.x + blockIdx.y * blockDim.x;
     if (t >= T || d >= D) return;
-    atomicAdd(&g_embed[(long)ids[t]*D+d], __half2float(dx[t*D+d]));
+    atomicAdd(&g_embed[(long)ids[t]*D+d], dx[t*D+d]);
 }
 
 // Positional embedding grad: g_pos[t,d] += dx[t,d]
@@ -1091,9 +1048,6 @@ extern "C" __global__ void f32_to_f16_2d(const float* in, __half* out, int n)
     out[i] = __float2half(in[i]);
 }
 
-// Adam update for embed/pos: f32 grad → f16 param
-// (reuses adam_update_f16_from_f32, same kernel)
-
 // Add f16 buffer into f32 accumulator (for tied embed grad: g_embed += tmp_f16)
 // Grid: ceil(n/256)  Block: 256
 extern "C" __global__ void add_f16_to_f32(const __half* src, float* dst, int n)
@@ -1114,8 +1068,8 @@ extern "C" __global__ void zero_scalar_f32(float* x)
 //  One block per row, 32 threads (one warp)
 // ─────────────────────────────────────────────────────────────
 extern "C" __global__ void layer_norm_bwd_dx(
-    __half*       dx,
-    const __half* dy,
+    float*        dx,
+    const float*  dy,
     const __half* x,
     const float*  mean,
     const float*  rstd,
@@ -1126,14 +1080,14 @@ extern "C" __global__ void layer_norm_bwd_dx(
     int tid = threadIdx.x;
     if (row >= N) return;
 
-    const __half* dyr = dy + row * D;
+    const float*  dyr = dy + row * D;
     const __half* xr  = x  + row * D;
-    __half*       dxr = dx + row * D;
+    float*        dxr = dx + row * D;
     float mu = mean[row], rs = rstd[row];
 
     float s1 = 0.f, s2 = 0.f;
     for (int i = tid; i < D; i += 32) {
-        float dyi = __half2float(dyr[i]);
+        float dyi = dyr[i];
         float gi  = __half2float(gamma[i]);
         float xh  = (__half2float(xr[i]) - mu) * rs;
         s1 += dyi * gi;
@@ -1145,11 +1099,11 @@ extern "C" __global__ void layer_norm_bwd_dx(
     }
     float inv_D = 1.f / (float)D;
     for (int i = tid; i < D; i += 32) {
-        float dyi = __half2float(dyr[i]);
+        float dyi = dyr[i];
         float gi  = __half2float(gamma[i]);
         float xh  = (__half2float(xr[i]) - mu) * rs;
         float dx_ = rs * (dyi * gi - inv_D * s1 - inv_D * xh * s2);
-        dxr[i] = __float2half(__half2float(dxr[i]) + dx_);
+        dxr[i] += dx_;
     }
 }
 
@@ -1161,7 +1115,7 @@ extern "C" __global__ void layer_norm_bwd_dx(
 extern "C" __global__ void ln_param_grad(
     float*        dgamma,
     float*        dbeta,
-    const __half* dy,
+    const float*  dy,
     const __half* x,
     const float*  mean,
     const float*  rstd,
@@ -1178,7 +1132,7 @@ extern "C" __global__ void ln_param_grad(
 
     float dg = 0.f, db = 0.f;
     for (int row = tid; row < N; row += bsz) {
-        float dyi = __half2float(dy[row * D + j]);
+        float dyi = dy[row * D + j];
         float mu  = mean[row];
         float rs  = rstd[row];
         float xh  = (__half2float(x[row * D + j]) - mu) * rs;
@@ -1202,18 +1156,18 @@ extern "C" __global__ void ln_param_grad(
 //  GELU backward: overwrite (dx = dy * gelu'(x), NOT +=)
 //  Use this when dx and dy point to the same buffer
 // ─────────────────────────────────────────────────────────────
-extern "C" __global__ void gelu_bwd_overwrite(__half* dx, const __half* dy, const __half* x, int n)
+extern "C" __global__ void gelu_bwd_overwrite(float* dx, const __half* x, int n)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float xi  = __half2float(x[i]);
-    float dyi = __half2float(dy[i]);
+    float dyi = dx[i];
     float c     = 0.7978845608f;
     float inner = c * (xi + 0.044715f * xi * xi * xi);
     float t     = tanhf(inner);
     float sech2 = 1.0f - t * t;
     float grad  = 0.5f * (1.0f + t) + 0.5f * xi * sech2 * c * (1.0f + 3.0f * 0.044715f * xi * xi);
-    dx[i] = __float2half(dyi * grad);
+    dx[i] = dyi * grad;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1271,7 +1225,7 @@ extern "C" __global__ void heads_merge_nb(
 // heads_split_nb: inp[N*T, D] → out[N*H, T, dh]
 // Grid: (N*T, H, 1)  Block: (dh, 1, 1)
 extern "C" __global__ void heads_split_nb(
-    const __half* inp, __half* out,
+    const float* inp, float* out,
     int NT, int T, int H, int dh)
 {
     int gt = blockIdx.x;
@@ -1286,8 +1240,8 @@ extern "C" __global__ void heads_split_nb(
 // qkv_grad_merge_nb: dq,dk,dv[N*H,T,dh] → d_qkv[N*T,3D]
 // Grid: (N*T, H, 1)  Block: (dh, 1, 1)
 extern "C" __global__ void qkv_grad_merge_nb(
-    const __half* dq, const __half* dk, const __half* dv,
-    __half* d_qkv, int NT, int T, int H, int dh)
+    const float* dq, const float* dk, const float* dv,
+    float* d_qkv, int NT, int T, int H, int dh)
 {
     int gt = blockIdx.x;
     int hd = blockIdx.y;
@@ -1304,13 +1258,13 @@ extern "C" __global__ void qkv_grad_merge_nb(
 // pos_grad_add_f32_nb: dx[N*T,D] → g_pos[T,D], t_local = gt%T
 // Grid: (N*T, ceil(D/256), 1)  Block: (256, 1, 1)
 extern "C" __global__ void pos_grad_add_f32_nb(
-    const __half* dx, float* g_pos, int NT, int T, int D)
+    const float* dx, float* g_pos, int NT, int T, int D)
 {
     int gt = blockIdx.x;
     int d  = threadIdx.x + blockIdx.y * blockDim.x;
     if (gt >= NT || d >= D) return;
     int t_local = gt % T;
-    atomicAdd(&g_pos[t_local*D+d], __half2float(dx[gt*D+d]));
+    atomicAdd(&g_pos[t_local*D+d], dx[gt*D+d]);
 }
 
 // ─────────────────────────────────────────────────────────────

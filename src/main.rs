@@ -1,8 +1,6 @@
 #![recursion_limit = "256"]
 
-mod lora;
-mod transformer_cuda;
-mod tokenizer;
+use aria::{tokenizer, transformer_cuda};
 mod storage;
 mod db;
 
@@ -86,17 +84,15 @@ fn main() -> anyhow::Result<()> {
         (m, t)
     } else if std::path::Path::new(&checkpoint_path).exists() && continue_train {
         println!("Loading checkpoint for continued training...");
-        let (mut m, mut t) = TransformerModel::load_checkpoint(&checkpoint_path)?;
+        let (mut m, mut t) = TransformerModel::load_checkpoint_for_training(&checkpoint_path)?;
         println!("Checkpoint loaded. Continuing training...\n");
         // In interactive continue mode, use all available datasets.
-        let all_files = crate::transformer_cuda::list_jsonl_files(data_dir).unwrap_or_default();
-        crate::transformer_cuda::pretrain_from_files(&mut m, &mut t, data_dir, &all_files, &checkpoint_path).ok();
-        m.save_checkpoint(&checkpoint_path, &t).ok();
+        let all_files = crate::transformer_cuda::list_jsonl_files(data_dir)?;
+        crate::transformer_cuda::pretrain_from_files(&mut m, &mut t, data_dir, &all_files, &checkpoint_path)?;
         (m, t)
     } else {
         let mut t = Tokenizer::new();
         let m = train_fresh(&mut t, data_dir, &checkpoint_path)?;
-        m.save_checkpoint(&checkpoint_path, &t).ok();
         (m, t)
     };
 
@@ -211,28 +207,23 @@ fn main() -> anyhow::Result<()> {
         }
         if input.is_empty() { continue; }
 
-        // Build context: pack as many recent exchanges as fit + current message
-        let current_prompt = tokenizer.encode_prompt(input);
-        // reserve room for the current prompt inside the window
-        let budget = MAX_CONTEXT_TOKENS.saturating_sub(current_prompt.len());
-        let mut hist_tokens: Vec<usize> = Vec::new();
-        for (user_text, aria_text) in history.iter().rev() {
-            let mut user_tokens = tokenizer.encode_prompt(user_text);
-            user_tokens.pop(); // remove trailing ASSISTANT token, we append the response instead
-            let aria_tokens = tokenizer.encode(aria_text);
-            let turn_len = user_tokens.len() + aria_tokens.len() + 1; // +1 for END
-            if 1 + hist_tokens.len() + turn_len >= budget { break; } // +1 for START
-            // prepend this (older) turn before the already-collected newer turns
-            let mut turn: Vec<usize> = user_tokens;
-            turn.extend(aria_tokens);
-            turn.push(3usize); // END
-            turn.extend(hist_tokens);
-            hist_tokens = turn;
+        let mut ids = tokenizer.encode_prompt(input);
+        let context_limit = model.max_seq_len.min(transformer_cuda::MAX_TOKENS_PER_SEQ);
+        if ids.len() >= context_limit {
+            println!("Prompt too long for the context window. Please shorten it.\n");
+            continue;
         }
-        // Append current user message (current_prompt already starts with START)
-        let full: Vec<usize> = hist_tokens.iter().chain(current_prompt.iter()).copied().collect();
-        let tokens = if full.len() <= MAX_CONTEXT_TOKENS + 30 { full } else { current_prompt };
-        if tokens.len() < 3 { continue; }
+        for (user_text, aria_text) in history.iter().rev() {
+            if aria_text.trim().is_empty() { continue; }
+            let (mut turn, _) = tokenizer.encode_dialog(&format!(
+                "Пользователь: {user_text}\nАссистент: {aria_text}"
+            ));
+            // Join complete turns with one START and no intermediate END.
+            turn.pop();
+            if turn.len() + ids.len() - 1 > MAX_CONTEXT_TOKENS.min(context_limit - 1) { break; }
+            turn.extend_from_slice(&ids[1..]);
+            ids = turn;
+        }
 
         let user_entry_id = Uuid::new_v4().to_string();
         let user_encrypted = encryptor.encrypt(input)?;
@@ -245,12 +236,11 @@ fn main() -> anyhow::Result<()> {
         print!("ARIA: ");
         io::stdout().flush()?;
 
-        let mut ids = tokens.clone();
-        let mut generated_tokens: Vec<usize> = Vec::new();
-
-        for step in 0..120 {
+        let prompt_len = ids.len();
+        let mut space_run = 0usize;
+        for _ in 0..120.min(context_limit - prompt_len) {
             let mut current_logits = model.forward_gpu(&ids);
-            tokenizer.mask_logits(&mut current_logits);
+            tokenizer.mask_generation_logits(&mut current_logits);
 
             let action = match mode {
                 SamplingMode::Greedy => model.sample_greedy(&current_logits),
@@ -258,16 +248,15 @@ fn main() -> anyhow::Result<()> {
                 SamplingMode::TopP { p, temperature } => model.sample_top_p(&current_logits, temperature, p),
             };
 
-            if action >= tokenizer.vocab_size() { break; }
-            if (action == 3 || action == 0) && step >= 3 { break; }
-            if action == 1 { continue; }
+            if action >= tokenizer.vocab_size() || tokenizer.is_stop_token(action)
+                || tokenizer.is_special_token(action) { break; }
 
-            generated_tokens.push(action);
             ids.push(action);
-            if ids.len() >= 256 { break; }
+            space_run = if tokenizer.is_space_token(action) { space_run + 1 } else { 0 };
+            if space_run >= tokenizer::MAX_SPACE_RUN { break; }
         }
 
-        let response_text = tokenizer.decode(&generated_tokens);
+        let response_text = tokenizer.decode(&ids[prompt_len..]).trim().to_string();
         println!("{}\n", response_text);
         history.push((input.to_string(), response_text.clone()));
         let aria_entry_id = Uuid::new_v4().to_string();
@@ -330,11 +319,11 @@ fn train_fresh(tokenizer: &mut Tokenizer, data_dir: &str, checkpoint_path: &str)
     let actual_vocab = tokenizer.vocab_size();
     println!("Vocabulary built: {} tokens", actual_vocab);
 
-    let mut model = TransformerModel::new(actual_vocab, 896, 14, 20, 3584, 2048);
+    let mut model = TransformerModel::new(actual_vocab, 896, 14, 20, 3584, transformer_cuda::MAX_TOKENS_PER_SEQ);
 
     println!("Pre-training...");
-    let all_files = crate::transformer_cuda::list_jsonl_files(data_dir).unwrap_or_default();
-    crate::transformer_cuda::pretrain_from_files(&mut model, tokenizer, data_dir, &all_files, checkpoint_path).ok();
+    let all_files = crate::transformer_cuda::list_jsonl_files(data_dir)?;
+    crate::transformer_cuda::pretrain_from_files(&mut model, tokenizer, data_dir, &all_files, checkpoint_path)?;
 
     println!("Training complete.\n");
     Ok(model)
