@@ -38,6 +38,9 @@ impl Config {
     fn key(self, tok: &Tokenizer, files: &[PathBuf]) -> Result<u64> {
         let mut h = DefaultHasher::new();
         "transformer-cache-v3".hash(&mut h);
+        if self.mode == Mode::Sft {
+            "require-dialog-pair-v1".hash(&mut h);
+        }
         self.hash(&mut h);
         self.stride().hash(&mut h);
         // Hash maps by content, not their serialization order. Includes both
@@ -146,18 +149,23 @@ pub struct SeqSourceInfo {
     pub line_no: u32,
 }
 
-fn encode(tok: &Tokenizer, text: &str, mode: Mode) -> (Vec<usize>, Vec<f32>) {
-    if mode == Mode::Sft
-        || text.lines().any(|line| {
-            let line = line.trim_start();
-            line.starts_with("Пользователь:") || line.starts_with("Ассистент:")
-        })
-    {
-        return tok.encode_dialog(text);
+enum Encoded {
+    Pair(Vec<usize>, Vec<f32>),
+    // No role markers: usable as prose for pretraining, not as an SFT target.
+    NoRoles,
+}
+
+fn encode(tok: &Tokenizer, text: &str, mode: Mode) -> Encoded {
+    if mode == Mode::Sft && !crate::tokenizer::has_dialog_pair(text) {
+        return Encoded::NoRoles;
+    }
+    if mode == Mode::Sft || crate::tokenizer::has_dialog_roles(text) {
+        let (ids, mask) = tok.encode_dialog(text);
+        return Encoded::Pair(ids, mask);
     }
     let ids = tok.encode_frozen(text);
     let mask = vec![1.0; ids.len().saturating_sub(1)];
-    (ids, mask)
+    Encoded::Pair(ids, mask)
 }
 
 fn write_sequence(
@@ -253,7 +261,11 @@ fn build_seq_cache_streaming(
             for record in encoded {
                 lines += 1;
                 let (ids, mut mask) = match record {
-                    Ok(Some(pair)) => pair,
+                    Ok(Some(Encoded::Pair(ids, mask))) => (ids, mask),
+                    Ok(Some(Encoded::NoRoles)) => {
+                        no_targets += 1;
+                        continue;
+                    }
                     Ok(None) => {
                         empty += 1;
                         continue;
@@ -556,7 +568,16 @@ mod tests {
         let prompt = "да ".repeat(150);
         let dialog = format!("Пользователь: {prompt}\nАссистент: нет");
         let trailing = format!("{dialog}\nПользователь: {prompt}");
-        let dir = Dataset::new(&[&prompt, "Пользователь: да нет", &dialog, &trailing])?;
+        let dir = Dataset::new(&[
+            &prompt,
+            "Пользователь: да нет",
+            "да да\nнет нет",
+            "Ассистент: нет нет",
+            "Ассистент: нет\nПользователь: да",
+            "Пользователь:\nАссистент: нет",
+            &dialog,
+            &trailing,
+        ])?;
         let files = list_jsonl_files(dir.path())?;
         let (path, idx, n) = prepare_sft_cache(&mut tok, dir.path(), &files, 256, 6, None)?;
         assert_eq!(n, 2);

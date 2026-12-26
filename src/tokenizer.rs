@@ -22,6 +22,33 @@ const PUNCTUATION: &[&str] = &[".", ",", "!", "?", ";", ":", "\"", "'", "(", ")"
 const USER_PREFIX:      &str = "Пользователь:";
 const ASSISTANT_PREFIX: &str = "Ассистент:";
 
+pub(crate) fn has_dialog_roles(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with(USER_PREFIX) || line.starts_with(ASSISTANT_PREFIX)
+    })
+}
+
+pub(crate) fn has_dialog_pair(text: &str) -> bool {
+    let mut in_user = false;
+    let mut has_question = false;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(question) = line.strip_prefix(USER_PREFIX) {
+            in_user = true;
+            has_question = !question.trim().is_empty();
+        } else if let Some(answer) = line.strip_prefix(ASSISTANT_PREFIX) {
+            if !has_question { return false; }
+            in_user = false;
+            if !answer.trim().is_empty() { return true; }
+        } else if in_user {
+            has_question = true;
+        } else if has_question {
+            return true;
+        }
+    }
+    false
+}
+
 // Максимум подряд идущих SPACE-токенов при генерации (F-08).
 // Модульная копия нужна для вызовов вида tokenizer::MAX_SPACE_RUN.
 pub const MAX_SPACE_RUN: usize = Tokenizer::MAX_SPACE_RUN;

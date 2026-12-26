@@ -116,8 +116,8 @@ fn main() -> anyhow::Result<()> {
     let (d_model, num_heads, num_layers, ffn_dim) = match preset.as_str() {
         "600k" => (96, 3, 4, 384),
         "small-900k" => (128, 4, 3, 512),
-        // 2048 vocab: approximately 9.6M parameters, with 6 transformer blocks.
-        "10m" => (352, 8, 6, 1408),
+        // 1960 tied embeddings and 256 positions: exactly 10,000,000 parameters.
+        "10m" => (352, 8, 6, 1472),
         _ => (896, 14, 20, 3584),
     };
     if compact && !std::path::Path::new(&checkpoint_path).exists() {
@@ -147,10 +147,12 @@ fn main() -> anyhow::Result<()> {
     let mut tokenizer = match preset.as_str() {
         // 1272 merges + 60 base tokens = 1332 tied embedding rows.
         "600k" => Tokenizer::with_vocab(1_788),
-        "small-900k" | "10m" => Tokenizer::with_vocab(2_048),
+        "small-900k" => Tokenizer::with_vocab(2_048),
+        // 1900 merges + 60 base tokens.
+        "10m" => Tokenizer::with_vocab(2_416),
         _ => Tokenizer::new(),
     };
-    if preset == "600k" {
+    if matches!(preset.as_str(), "600k" | "10m") {
         // Give all sources a share even if the first corpus exceeds the vocabulary budget.
         let quota = vocab_lines.div_ceil(selected_files.len());
         for file in &selected_files {
@@ -163,6 +165,9 @@ fn main() -> anyhow::Result<()> {
     let vocab_size = tokenizer.vocab_size();
     if preset == "600k" {
         anyhow::ensure!(vocab_size == 1332, "600k requires 1332 tokens, got {vocab_size}; increase vocabulary training data");
+    }
+    if preset == "10m" {
+        anyhow::ensure!(vocab_size == 1960, "10m requires 1960 tokens, got {vocab_size}; increase vocabulary training data");
     }
     println!("Vocab size: {}\n", vocab_size);
     println!("Selected {} dataset(s):", selected_files.len());
