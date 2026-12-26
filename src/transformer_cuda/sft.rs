@@ -96,10 +96,19 @@ pub fn finetune_from_files(
         .ok()
         .map(|s| s.parse::<usize>())
         .transpose()?;
+    let mut files = selected_files.to_vec();
+    if let Some(path) = std::env::var_os("ARIA_SFT_VALIDATION") {
+        anyhow::ensure!(max_seqs.is_none(), "Do not cap a cache with external validation");
+        let path = fs::canonicalize(path)?;
+        for file in selected_files {
+            anyhow::ensure!(fs::canonicalize(file)? != path, "Validation file is also in training");
+        }
+        files.push(path);
+    }
     let (cache_path, index_path, _) = super::prepare_sft_cache(
         tokenizer,
         data_dir,
-        selected_files,
+        &files,
         max_len,
         MIN_TOKENS_PER_SEQ,
         max_seqs,
@@ -108,7 +117,12 @@ pub fn finetune_from_files(
     let sources = load_seq_sources(&index_path)?;
     anyhow::ensure!(offsets.len() == sources.len(), "Inconsistent SFT index");
     let n = offsets.len().min(max_seqs.unwrap_or(usize::MAX));
-    let (mut train, validation) = split_sources(&sources[..n]);
+    let (mut train, validation) = if files.len() > selected_files.len() {
+        (0..n).partition::<Vec<_>, _>(|&i| (sources[i].file_id as usize) < selected_files.len())
+    } else {
+        split_sources(&sources[..n])
+    };
+    anyhow::ensure!(!train.is_empty(), "No usable SFT training records");
     anyhow::ensure!(
         !validation.is_empty(),
         "SFT needs at least two usable records in one dataset for validation"
@@ -152,6 +166,8 @@ pub fn finetune_from_files(
     model.save_checkpoint(checkpoint_path, tokenizer)?;
     let mut best_step = 0;
     let mut stale = 0;
+    let started = Instant::now();
+    let mut seen = 0usize;
     'epochs: for epoch in 1..=epochs {
         train.shuffle(&mut rng);
         for indices in train.chunks(batch_size) {
@@ -168,8 +184,11 @@ pub fn finetune_from_files(
             let rate = step_lr(lr, step, warmup, total_steps);
             let loss = model.train_batch_masked(&batch.seqs, &batch.masks, rate);
             anyhow::ensure!(loss.is_finite(), "Non-finite SFT loss at step {step}");
+            seen += indices.len();
             if step == 1 || step % 10 == 0 || step == total_steps {
-                println!("SFT epoch {epoch}/{epochs} step {step}/{total_steps} loss={loss:.6} lr={rate:.3e}");
+                let progress = training_progress(started, step, total_steps);
+                let speed = seen as f64 / started.elapsed().as_secs_f64().max(0.001);
+                println!("SFT epoch {epoch}/{epochs} step {step}/{total_steps} | {progress} | loss={loss:.6} | {speed:.0} seq/s | lr={rate:.3e}");
             }
             if step % eval_every != 0 && step != total_steps {
                 continue;

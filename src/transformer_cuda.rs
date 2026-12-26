@@ -865,7 +865,7 @@ impl TransformerModel {
         println!("  Layers:  {}", num_layers);
         println!("  FFN:     {}", ffn_dim);
         println!("  SeqLen:  {}", max_seq_len);
-        println!("  Params:  ~{:.1}M", total as f32 / 1e6);
+        println!("  Params:  {total} (~{:.1}M)", total as f32 / 1e6);
         println!("================================");
 
         let m_embed  = zf32(&stream, vocab_size * d_model);
@@ -883,7 +883,11 @@ impl TransformerModel {
 
         // ── GPU training v2 buffers ──────────────────────────────
         let mt = max_seq_len;  // Use full max_seq_len for buffer allocation
-        let mbn = MICRO_BATCH_N;
+        let mbn = std::env::var("ARIA_MICRO_BATCH_SIZE").ok()
+            .map(|s| s.parse::<usize>().expect("invalid ARIA_MICRO_BATCH_SIZE"))
+            .unwrap_or(MICRO_BATCH_N);
+        assert!((1..=64).contains(&mbn), "ARIA_MICRO_BATCH_SIZE must be 1..=64");
+        println!("  Micro-batch: {mbn}");
         macro_rules! z16m { ($n:expr) => { z16(&stream, $n) } }
         macro_rules! zf32 { ($n:expr) => { zf32(&stream, $n) } }
         macro_rules! zi32 { ($n:expr) => { stream.clone_htod(&vec![0i32; $n]).unwrap() } }
@@ -1809,7 +1813,8 @@ impl TransformerModel {
         let nb  = seqs.len();
         if nb == 0 { return 0.0; }
         assert_eq!(seqs.len(), masks.len());
-        assert!(self.tgt_buf.len() >= MICRO_BATCH_N * mt, "training buffers already freed");
+        let micro_n = self.ids_buf.len() / mt;
+        assert!(self.tgt_buf.len() >= micro_n * mt, "training buffers already freed");
         let one = f16::from_f32(1.0);
         let backward = i32::from(lr.is_some());
         if lr.is_some() {
@@ -1832,7 +1837,6 @@ impl TransformerModel {
             .launch(LaunchConfig { grid_dim: (1,1,1), block_dim: (1,1,1), shared_mem_bytes: 0 }).unwrap(); }
 
         let mut tok_counted = 0usize;
-        let micro_n = MICRO_BATCH_N;
 
         // ── MICRO-BATCH LOOP: process micro_n sequences at once ──────
         let mut chunk_start = 0usize;
@@ -2630,6 +2634,13 @@ fn adam_update_cpu(param: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32]
     }
 }
 
+fn training_progress(start: Instant, done: usize, total: usize) -> String {
+    let remaining = total.saturating_sub(done);
+    let seconds = (start.elapsed().as_secs_f64() * remaining as f64 / done.max(1) as f64).ceil() as u64;
+    format!("{:.2}% | {remaining} steps remaining | ETA {:02}:{:02}:{:02}",
+        100.0 * done as f64 / total.max(1) as f64, seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
 // ─────────────────────────────────────────────────────────────
 //  Training loop (mirrors pretrain_from_files from model_cuda.rs)
 // ─────────────────────────────────────────────────────────────
@@ -2678,8 +2689,11 @@ pub fn pretrain_from_files(
     let mut seq_by_offset: Vec<usize> = (0..n).collect();
     seq_by_offset.sort_by_key(|&i| offsets[i]);
 
+    let started = Instant::now();
     let mut global_batches = 0usize;
-    const CHECKPOINT_EVERY_BATCHES: usize = 80_000;
+    let checkpoint_every = std::env::var("ARIA_CHECKPOINT_EVERY")
+        .ok().map(|s| s.parse::<usize>()).transpose()?.unwrap_or(80_000);
+    anyhow::ensure!(checkpoint_every > 0, "ARIA_CHECKPOINT_EVERY must be positive");
 
     for epoch in 0..epochs {
     let mut epoch_loss = 0.0f32;
@@ -2689,10 +2703,12 @@ pub fn pretrain_from_files(
     #[cfg(feature = "train_debug")]
     let selected_files_dbg: Vec<String> = selected_files.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
 
-        // Shuffle within windows of `window` sequences so the order varies each
-        // epoch but disk reads remain clustered (forward-only within each window).
+        // Mix sources across the epoch without random reads over the entire mmap.
         let window = (batch_size * 512).max(32768);
-        let mut order = seq_by_offset.clone();
+        let mut blocks: Vec<_> = seq_by_offset.chunks(256).collect();
+        blocks.shuffle(&mut rng);
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        for block in blocks { order.extend_from_slice(block); }
         for chunk in order.chunks_mut(window) {
             chunk.shuffle(&mut rng);
         }
@@ -2751,18 +2767,18 @@ pub fn pretrain_from_files(
             epoch_batches += 1;
             global_batches += 1;
 
-            if global_batches.is_multiple_of(CHECKPOINT_EVERY_BATCHES) {
+            if global_batches.is_multiple_of(checkpoint_every) {
                 let periodic_path = format!("{}.{}_batches.gguf", checkpoint_path, global_batches);
                 println!("\n  Saving periodic checkpoint at {} batches -> {}", global_batches, periodic_path);
                 model.save_checkpoint(&periodic_path, tokenizer)?;
             }
 
-            if step % 10 == 0 {
-                let remaining = n_batches.saturating_sub(step + 1);
+            if step % 10 == 0 || step + 1 == n_batches {
+                let progress = training_progress(started, global_batches, total_steps);
                 let elapsed = t0.elapsed().as_secs_f32();
-                let seq_per_s = ((step + 1) * batch_size) as f32 / elapsed.max(0.001);
-                println!("  Epoch {}/{}  |  batch {}/{}  ({} remaining)  |  loss={:.4}  |  {:.0} seq/s  |  lr={:.6}",
-                    epoch+1, epochs, step+1, n_batches, remaining,
+                let seq_per_s = (step * batch_size + batch_indices.len()) as f32 / elapsed.max(0.001);
+                println!("  Epoch {}/{}  |  batch {}/{}  |  {progress}  |  loss={:.4}  |  {:.0} seq/s  |  lr={:.6}",
+                    epoch+1, epochs, step+1, n_batches,
                     epoch_loss / epoch_batches as f32, seq_per_s, step_lr);
             }
         }

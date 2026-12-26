@@ -576,8 +576,13 @@ impl Tokenizer {
             return vec![];
         }
 
+        self.encode_frozen(text)
+    }
+
+    pub(crate) fn encode_frozen(&self, text: &str) -> Vec<usize> {
+        assert!(self.frozen, "freeze tokenizer before encoding");
         let mut tokens = vec![START];
-        self.encode_text_to_tokens(&clean_line(&text.replace('\n', " ")), &mut tokens);
+        self.encode_text_to_tokens(&clean_line(text), &mut tokens);
         tokens.push(END);
         tokens
     }
@@ -611,7 +616,7 @@ impl Tokenizer {
     //   * a record without any role marker is split by the "task → answer" heuristic:
     //     the first non-empty line and its separator are context only. Without
     //     an answer the entire mask, including the END target, is zero.
-    pub fn encode_dialog(&mut self, text: &str) -> (Vec<usize>, Vec<f32>) {
+    pub fn encode_dialog(&self, text: &str) -> (Vec<usize>, Vec<f32>) {
         let mut tokens: Vec<usize> = vec![START];
         // labels[i] refers to tokens[i]: 1.0 -> predicting tokens[i] is trained.
         // mask[t] is labels[t + 1], therefore labels[0] (START) is never used.

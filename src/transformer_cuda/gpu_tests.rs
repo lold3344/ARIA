@@ -26,7 +26,7 @@ fn ce_matches_inference_and_accumulates_across_microbatches() {
     assert!((zero_lr - eval).abs() < 0.01);
     assert_eq!(model.adam_step, 0);
 
-    let copies = MICRO_BATCH_N + 1;
+    let copies = model.ids_buf.len() / model.max_seq_len + 1;
     let loss = model.train_batch_masked(&vec![ids.clone(); copies], &vec![mask; copies], 1e-4);
     assert_eq!(model.adam_step, 1);
     assert!((loss - expected).abs() < 0.01);

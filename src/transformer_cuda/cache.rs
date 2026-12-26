@@ -45,7 +45,8 @@ impl Config {
         let tokenizer: serde_json::Value = serde_json::from_str(&tok.to_json_string())?;
         tokenizer.hash(&mut h);
         for path in files {
-            let meta = fs::metadata(path).with_context(|| format!("Cannot stat {}", path.display()))?;
+            let meta =
+                fs::metadata(path).with_context(|| format!("Cannot stat {}", path.display()))?;
             (path, meta.len(), meta.modified()?).hash(&mut h);
         }
         Ok(h.finish())
@@ -62,7 +63,12 @@ pub fn prepare_seq_cache(
     min_len: usize,
     max_seqs: Option<usize>,
 ) -> Result<(String, String, usize)> {
-    let config = Config { mode: Mode::Pretrain, max_len, min_len, max_seqs };
+    let config = Config {
+        mode: Mode::Pretrain,
+        max_len,
+        min_len,
+        max_seqs,
+    };
     prepare_cache(tokenizer, data_dir, selected_files, config)
 }
 
@@ -74,7 +80,12 @@ pub(super) fn prepare_sft_cache(
     min_len: usize,
     max_seqs: Option<usize>,
 ) -> Result<(String, String, usize)> {
-    let config = Config { mode: Mode::Sft, max_len, min_len, max_seqs };
+    let config = Config {
+        mode: Mode::Sft,
+        max_len,
+        min_len,
+        max_seqs,
+    };
     prepare_cache(tokenizer, data_dir, selected_files, config)
 }
 
@@ -85,10 +96,17 @@ fn prepare_cache(
     config: Config,
 ) -> Result<(String, String, usize)> {
     ensure!(!files.is_empty(), "No .jsonl files selected");
-    ensure!(config.max_len >= config.min_len.max(2) && u32::try_from(config.max_len).is_ok(),
-            "Invalid sequence lengths: min={}, max={}", config.min_len, config.max_len);
+    ensure!(
+        config.max_len >= config.min_len.max(2) && u32::try_from(config.max_len).is_ok(),
+        "Invalid sequence lengths: min={}, max={}",
+        config.min_len,
+        config.max_len
+    );
     let key = config.key(tok, files)?;
-    let cache_path = format!("{data_dir}/sequences_cache_transformer_{:?}_{key:016x}.bin", config.mode);
+    let cache_path = format!(
+        "{data_dir}/sequences_cache_transformer_{:?}_{key:016x}.bin",
+        config.mode
+    );
     let index_path = format!("{cache_path}.idx");
     if let Ok(n) = validate_cache(&cache_path, &index_path, config, files.len()) {
         return Ok((cache_path, index_path, n));
@@ -128,14 +146,16 @@ pub struct SeqSourceInfo {
     pub line_no: u32,
 }
 
-fn encode(tok: &mut Tokenizer, text: &str, mode: Mode) -> (Vec<usize>, Vec<f32>) {
-    if mode == Mode::Sft || text.lines().any(|line| {
-        let line = line.trim_start();
-        line.starts_with("Пользователь:") || line.starts_with("Ассистент:")
-    }) {
+fn encode(tok: &Tokenizer, text: &str, mode: Mode) -> (Vec<usize>, Vec<f32>) {
+    if mode == Mode::Sft
+        || text.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("Пользователь:") || line.starts_with("Ассистент:")
+        })
+    {
         return tok.encode_dialog(text);
     }
-    let ids = tok.encode(text);
+    let ids = tok.encode_frozen(text);
     let mask = vec![1.0; ids.len().saturating_sub(1)];
     (ids, mask)
 }
@@ -182,9 +202,15 @@ fn build_seq_cache_streaming(
     let min_len = config.min_len.max(2);
     let max_len = config.max_len;
 
-    println!("Building {:?} sequence cache from {} files", config.mode, files.len());
+    println!(
+        "Building {:?} sequence cache from {} files",
+        config.mode,
+        files.len()
+    );
     for (file_id, path) in files.iter().enumerate() {
-        if count >= cap { break; }
+        if count >= cap {
+            break;
+        }
         let file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
         let before = count;
         let mut lines = 0usize;
@@ -194,51 +220,105 @@ fn build_seq_cache_streaming(
         let mut no_targets = 0usize;
         let mut long = 0usize;
         let mut targets = 0usize;
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            lines += 1;
-            let Ok(obj) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-                invalid += 1;
-                continue;
-            };
-            let Some(text) = obj.get("text").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
-                empty += 1;
-                continue;
-            };
-            let (ids, mut mask) = encode(tok, text, config.mode);
-            if ids.len() < min_len {
-                short += 1;
-                continue;
-            }
-            ensure!(mask.len() == ids.len() - 1, "Invalid target mask at {}:{lines}", path.display());
-            let Some(last) = mask.iter().rposition(|&m| m > 0.5) else {
-                no_targets += 1;
-                continue;
-            };
-            if ids.len() > max_len { long += 1; }
-            let source = SeqSourceInfo { file_id: u32::try_from(file_id)?, line_no: u32::try_from(lines)? };
-            // SFT keeps the latest answer plus as much preceding context as fits,
-            // even when a long, unlabelled user turn follows that answer.
-            let mut start = match config.mode {
-                Mode::Pretrain => 0,
-                Mode::Sft => (last + 2).saturating_sub(max_len),
-            };
-            loop {
-                let end = (start + max_len).min(ids.len());
-                let weights = &mask[start..end - 1];
-                let trained = weights.iter().filter(|&&m| m > 0.5).count();
-                if trained > 0 {
-                    write_sequence(&mut cache, &mut index, &mut offset, source, &ids[start..end], weights)?;
-                    count += 1;
-                    targets += trained;
-                    if count.is_multiple_of(100_000) { println!("  cached {count} sequences..."); }
+        use rayon::prelude::*;
+        let mut input = BufReader::new(file).lines();
+        // Bound the working set for large articles. Collect in source order so that
+        // line numbers, cap semantics and deterministic validation splits are stable.
+        while count < cap {
+            let mut chunk = Vec::new();
+            let mut bytes = 0;
+            for line in input.by_ref().take(4096) {
+                let line = line?;
+                bytes += line.len();
+                chunk.push(line);
+                if bytes >= 8 * 1024 * 1024 {
+                    break;
                 }
-                if config.mode == Mode::Sft || end == ids.len() || count == cap { break; }
-                start = (start + config.stride()).min(ids.len() - min_len);
-                // mask[i] predicts ids[i+1]: 128 shared tokens duplicate 127 targets.
-                mask[start..end - 1].fill(0.0);
             }
-            if count == cap { break; }
+            if chunk.is_empty() {
+                break;
+            }
+            let encoded: Vec<_> = chunk
+                .par_iter()
+                .map(|line| {
+                    let obj = serde_json::from_str::<serde_json::Value>(line.trim())?;
+                    Ok::<_, serde_json::Error>(
+                        obj.get("text")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|text| encode(tok, text, config.mode)),
+                    )
+                })
+                .collect();
+            for record in encoded {
+                lines += 1;
+                let (ids, mut mask) = match record {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        empty += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        invalid += 1;
+                        continue;
+                    }
+                };
+                if ids.len() < min_len {
+                    short += 1;
+                    continue;
+                }
+                ensure!(
+                    mask.len() == ids.len() - 1,
+                    "Invalid target mask at {}:{lines}",
+                    path.display()
+                );
+                let Some(last) = mask.iter().rposition(|&m| m > 0.5) else {
+                    no_targets += 1;
+                    continue;
+                };
+                if ids.len() > max_len {
+                    long += 1;
+                }
+                let source = SeqSourceInfo {
+                    file_id: u32::try_from(file_id)?,
+                    line_no: u32::try_from(lines)?,
+                };
+                // SFT keeps the latest answer plus as much preceding context as fits,
+                // even when a long, unlabelled user turn follows that answer.
+                let mut start = match config.mode {
+                    Mode::Pretrain => 0,
+                    Mode::Sft => (last + 2).saturating_sub(max_len),
+                };
+                loop {
+                    let end = (start + max_len).min(ids.len());
+                    let weights = &mask[start..end - 1];
+                    let trained = weights.iter().filter(|&&m| m > 0.5).count();
+                    if trained > 0 {
+                        write_sequence(
+                            &mut cache,
+                            &mut index,
+                            &mut offset,
+                            source,
+                            &ids[start..end],
+                            weights,
+                        )?;
+                        count += 1;
+                        targets += trained;
+                        if count.is_multiple_of(100_000) {
+                            println!("  cached {count} sequences...");
+                        }
+                    }
+                    if config.mode == Mode::Sft || end == ids.len() || count == cap {
+                        break;
+                    }
+                    start = (start + config.stride()).min(ids.len() - min_len);
+                    // mask[i] predicts ids[i+1]: 128 shared tokens duplicate 127 targets.
+                    mask[start..end - 1].fill(0.0);
+                }
+                if count == cap {
+                    break;
+                }
+            }
         }
         let kept = lines - invalid - empty - short - no_targets;
         println!("  [{file_id}] {}: lines={lines} kept={kept} invalid={invalid} empty={empty} short={short} no_targets={no_targets} long={long} sequences={} targets={targets}",
@@ -265,7 +345,10 @@ fn visit_index(
     let mut reader = BufReader::new(File::open(index_path)?);
     let n = read_count(&mut reader)?;
     let size = reader.get_ref().metadata()?.len();
-    ensure!(n.checked_mul(INDEX_BYTES) == Some(size - HEADER_BYTES), "Invalid index size");
+    ensure!(
+        n.checked_mul(INDEX_BYTES) == Some(size - HEADER_BYTES),
+        "Invalid index size"
+    );
     let mut next = HEADER_BYTES;
     let mut entry = [0; INDEX_BYTES as usize];
     for _ in 0..n {
@@ -274,30 +357,49 @@ fn visit_index(
         let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
         let file_id = u32::from_le_bytes(entry[12..16].try_into().unwrap());
         let line_no = u32::from_le_bytes(entry[16..].try_into().unwrap());
-        ensure!(offset == next && len >= 2 && line_no > 0, "Invalid cache index entry");
-        next = offset.checked_add(record_bytes(len)).context("Cache offset overflow")?;
+        ensure!(
+            offset == next && len >= 2 && line_no > 0,
+            "Invalid cache index entry"
+        );
+        next = offset
+            .checked_add(record_bytes(len))
+            .context("Cache offset overflow")?;
         visit(offset, len as usize, SeqSourceInfo { file_id, line_no })?;
     }
     Ok((usize::try_from(n)?, next))
 }
 
-fn validate_cache(cache_path: &str, index_path: &str, config: Config, files: usize) -> Result<usize> {
+fn validate_cache(
+    cache_path: &str,
+    index_path: &str,
+    config: Config,
+    files: usize,
+) -> Result<usize> {
     let mut cache = File::open(cache_path)?;
     let count = read_count(&mut cache)?;
     let mut last = None;
     let (n, end) = visit_index(index_path, |offset, len, source| {
-        ensure!((config.min_len..=config.max_len).contains(&len), "Wrong sequence length");
+        ensure!(
+            (config.min_len..=config.max_len).contains(&len),
+            "Wrong sequence length"
+        );
         ensure!((source.file_id as usize) < files, "Unknown source file");
         last = Some((offset, len));
         Ok(())
     })?;
-    ensure!(n as u64 == count && n <= config.max_seqs.unwrap_or(usize::MAX), "Wrong cache count");
+    ensure!(
+        n as u64 == count && n <= config.max_seqs.unwrap_or(usize::MAX),
+        "Wrong cache count"
+    );
     ensure!(end == cache.metadata()?.len(), "Wrong cache size");
     if let Some((offset, len)) = last {
         cache.seek(SeekFrom::Start(offset))?;
         let mut bytes = [0; 4];
         cache.read_exact(&mut bytes)?;
-        ensure!(u32::from_le_bytes(bytes) as usize == len, "Wrong last sequence length");
+        ensure!(
+            u32::from_le_bytes(bytes) as usize == len,
+            "Wrong last sequence length"
+        );
     }
     Ok(n)
 }
@@ -324,14 +426,22 @@ pub(super) fn read_seq_mmap(data: &[u8], offset: u64, max_len: usize) -> (Vec<us
     let Some(record) = usize::try_from(offset).ok().and_then(|off| data.get(off..)) else {
         return Default::default();
     };
-    let Some(header) = record.get(..4) else { return Default::default(); };
+    let Some(header) = record.get(..4) else {
+        return Default::default();
+    };
     let len = u32::from_le_bytes(header.try_into().unwrap());
     if len < 2 || len as usize > max_len || record_bytes(len) > record.len() as u64 {
         return Default::default();
     }
     let (ids, mask) = record[4..record_bytes(len) as usize].split_at(len as usize * 4);
-    let ids = ids.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
-    let mask = mask.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let ids = ids
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .collect();
+    let mask = mask
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
     (ids, mask)
 }
 
@@ -377,7 +487,10 @@ mod tests {
         let plain = "да\nнет";
         let dialog = "Пользователь: да\nАссистент: нет";
         let dir = Dataset::new(&["", plain])?;
-        fs::write(dir.0.join("b.jsonl"), serde_json::json!({"text": dialog}).to_string())?;
+        fs::write(
+            dir.0.join("b.jsonl"),
+            serde_json::json!({"text": dialog}).to_string(),
+        )?;
         let files = list_jsonl_files(dir.path())?;
         let (path, idx, n) = prepare_seq_cache(&mut tok, dir.path(), &files, 256, 2, None)?;
         assert_eq!(n, 2);
@@ -387,12 +500,26 @@ mod tests {
         let weights = vec![1.0; ids.len() - 1];
         assert_eq!(offsets, [8, 8 + 8 * ids.len() as u64]);
         assert_eq!(read_seq_mmap(&data, offsets[0], 256), (ids, weights));
-        assert_eq!(read_seq_mmap(&data, offsets[1], 256), tok.encode_dialog(dialog));
-        assert_eq!(load_seq_sources(&idx)?, [
-            SeqSourceInfo { file_id: 0, line_no: 2 },
-            SeqSourceInfo { file_id: 1, line_no: 1 },
-        ]);
-        assert!(read_seq_mmap(&data[..data.len() - 1], offsets[1], 256).0.is_empty());
+        assert_eq!(
+            read_seq_mmap(&data, offsets[1], 256),
+            tok.encode_dialog(dialog)
+        );
+        assert_eq!(
+            load_seq_sources(&idx)?,
+            [
+                SeqSourceInfo {
+                    file_id: 0,
+                    line_no: 2
+                },
+                SeqSourceInfo {
+                    file_id: 1,
+                    line_no: 1
+                },
+            ]
+        );
+        assert!(read_seq_mmap(&data[..data.len() - 1], offsets[1], 256)
+            .0
+            .is_empty());
         Ok(())
     }
 
@@ -450,13 +577,27 @@ mod tests {
         let tok = tokenizer();
         let dir = Dataset::new(&["да нет"])?;
         let files = list_jsonl_files(dir.path())?;
-        let cfg = Config { mode: Mode::Pretrain, max_len: 256, min_len: 6, max_seqs: None };
+        let cfg = Config {
+            mode: Mode::Pretrain,
+            max_len: 256,
+            min_len: 6,
+            max_seqs: None,
+        };
         let key = cfg.key(&tok, &files)?;
         for other in [
-            Config { mode: Mode::Sft, ..cfg },
-            Config { max_len: 128, ..cfg },
+            Config {
+                mode: Mode::Sft,
+                ..cfg
+            },
+            Config {
+                max_len: 128,
+                ..cfg
+            },
             Config { min_len: 5, ..cfg },
-            Config { max_seqs: Some(1), ..cfg },
+            Config {
+                max_seqs: Some(1),
+                ..cfg
+            },
         ] {
             assert_ne!(key, other.key(&tok, &files)?);
         }
@@ -474,10 +615,18 @@ mod tests {
         assert_ne!(key, cfg.key(&remapped, &files)?);
         let mut value: serde_json::Value = serde_json::from_str(&json)?;
         value["merges"] = serde_json::json!([["д", "а"]]);
-        assert_ne!(key, cfg.key(&Tokenizer::from_json_string(&value.to_string())?, &files)?);
+        assert_ne!(
+            key,
+            cfg.key(&Tokenizer::from_json_string(&value.to_string())?, &files)?
+        );
 
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-        let touch = || File::options().write(true).open(&files[0])?.set_modified(time);
+        let touch = || {
+            File::options()
+                .write(true)
+                .open(&files[0])?
+                .set_modified(time)
+        };
         touch()?;
         let touched = cfg.key(&tok, &files)?;
         assert_ne!(key, touched);

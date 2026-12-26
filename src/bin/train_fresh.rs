@@ -112,15 +112,15 @@ fn main() -> anyhow::Result<()> {
     // Tokenizer is embedded in the GGUF checkpoint.
 
     let preset = std::env::var("ARIA_MODEL_PRESET").unwrap_or_else(|_| "large".to_string());
-    let small_model = preset == "small-900k";
-    let ten_m_model = preset == "10m";
+    let compact = matches!(preset.as_str(), "600k" | "small-900k" | "10m");
     let (d_model, num_heads, num_layers, ffn_dim) = match preset.as_str() {
+        "600k" => (96, 3, 4, 384),
         "small-900k" => (128, 4, 3, 512),
         // 2048 vocab: approximately 9.6M parameters, with 6 transformer blocks.
         "10m" => (352, 8, 6, 1408),
         _ => (896, 14, 20, 3584),
     };
-    if (small_model || ten_m_model) && !std::path::Path::new(&checkpoint_path).exists() {
+    if compact && !std::path::Path::new(&checkpoint_path).exists() {
         std::fs::create_dir_all(std::path::Path::new(&checkpoint_path).parent().unwrap_or(std::path::Path::new(".")))?;
     }
     let max_seq = aria::transformer_cuda::MAX_TOKENS_PER_SEQ;
@@ -139,18 +139,31 @@ fn main() -> anyhow::Result<()> {
         prompt_dataset_selection(&all_files)?
     };
 
+    anyhow::ensure!(!selected_files.is_empty(), "Select at least one dataset");
     let vocab_lines: usize = std::env::var("ARIA_VOCAB_LINES")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(2_000_000);
 
     println!("Building vocabulary from selected datasets (max {} records)...", vocab_lines);
-    let mut tokenizer = if small_model || ten_m_model {
-        Tokenizer::with_vocab(2_048)
-    } else {
-        Tokenizer::new()
+    let mut tokenizer = match preset.as_str() {
+        // 1272 merges + 60 base tokens = 1332 tied embedding rows.
+        "600k" => Tokenizer::with_vocab(1_788),
+        "small-900k" | "10m" => Tokenizer::with_vocab(2_048),
+        _ => Tokenizer::new(),
     };
-    feed_tokenizer(data_dir, &selected_files, &mut tokenizer, vocab_lines)?;
+    if preset == "600k" {
+        // Give all sources a share even if the first corpus exceeds the vocabulary budget.
+        let quota = vocab_lines.div_ceil(selected_files.len());
+        for file in &selected_files {
+            feed_tokenizer(data_dir, std::slice::from_ref(file), &mut tokenizer, quota)?;
+        }
+    } else {
+        feed_tokenizer(data_dir, &selected_files, &mut tokenizer, vocab_lines)?;
+    }
     tokenizer.freeze();
     let vocab_size = tokenizer.vocab_size();
+    if preset == "600k" {
+        anyhow::ensure!(vocab_size == 1332, "600k requires 1332 tokens, got {vocab_size}; increase vocabulary training data");
+    }
     println!("Vocab size: {}\n", vocab_size);
     println!("Selected {} dataset(s):", selected_files.len());
     for p in &selected_files { println!("  - {}", p.display()); }
