@@ -1,4 +1,4 @@
-﻿# **Research tool. The author is not responsible for misuse, training data, or generated content.**
+# **Research tool. The author is not responsible for misuse, training data, or generated content.**
 
 > **Legal notice:** I am not responsible for anyone who uses this tool for illegal purposes. If you train this model and use it for hacking, criminal activity, or any other unlawful actions, that is entirely your own responsibility.
 
